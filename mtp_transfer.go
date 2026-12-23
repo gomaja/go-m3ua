@@ -1333,7 +1333,7 @@ func (c *Association) writeMTPTransferContext(ctx context.Context, request MTPTr
 	if c.congestionProfile(key) != profile {
 		return 0, newDataNotSent(key, stream, ErrCongestionMethodMismatch)
 	}
-	if err := c.submitDataContext(ctx, c.encodeDataFrame(&data), key, stream); err != nil {
+	if err := c.submitDataContext(ctx, c.encodeDataFrame(&data), key, stream, dataAdmission{payload: &data.ProtocolData}); err != nil {
 		return 0, err
 	}
 	return len(data.ProtocolData.Data), nil

@@ -381,17 +381,16 @@ func (c *Association) overriddenByAlternateAsp(n *messages.Notify) bool {
 // Standing the association down for a context nobody overrode takes traffic off
 // Application Servers this ASP is still the active one for.
 //
-// A Notify naming every context the association carries is the
-// whole-association case and keeps the state move. A missing context has the
-// same meaning: Section 4.3.4.5 says configuration identifies the ASP's AS
-// memberships and the receiver takes the appropriate action in each AS.
+// A Notify naming every numbered context covers the whole association
+// only if no contextless AS coexists (RFC 4666 §§4.3.4.3, 4.4.1).
+// An omitted parameter covers all configured memberships (§4.3.4.5).
 // Anything narrower is recorded per context; see noteRoutingContextsOverridden
 // for what that does and does not implement.
 func (c *Association) overrideScope(n *messages.Notify) bool {
 	named := n.RoutingContext.RoutingContexts()
 	configured := c.configuredLocalRoutingContexts()
-	wholeAssociation := len(named) == 0 || len(configured) == 0
-	if !wholeAssociation {
+	wholeAssociation := len(named) == 0
+	if !wholeAssociation && !c.hasConfiguredLocalContextlessAS() {
 		overridden := make(map[uint32]struct{}, len(named))
 		for _, rc := range named {
 			overridden[rc] = struct{}{}
@@ -406,12 +405,15 @@ func (c *Association) overrideScope(n *messages.Notify) bool {
 	}
 
 	if c.role != RoleIPSP {
-		if !wholeAssociation {
-			// At least one Application Server is untouched, so the association
-			// carries on and only the named contexts stop.
-			c.noteRoutingContextsOverridden(named)
+		if wholeAssociation {
+			// RFC 4666 §4.3.4.3. A later scoped Ack restores only its own ASes.
+			c.noteNoRoutingContextsAcked()
+			return true
 		}
-		return wholeAssociation
+		// RFC 4666 §4.3.4.3. Separate notifications can displace the last
+		// acknowledged membership without naming every configured RC.
+		c.noteRoutingContextsOverridden(named)
+		return c.stateForAcknowledgedRoutingContexts() == StateASPInactive
 	}
 	if c.isIPSPDoubleExchange() {
 		if wholeAssociation {

@@ -599,3 +599,39 @@ func TestMTPRouteStatusesScalesWithRouteCount(t *testing.T) {
 			growth, smallElapsed, largeElapsed, maxGrowth)
 	}
 }
+
+// BenchmarkDestinationSnapshotWithRouteChanges measures writer progress while
+// a management reader repeatedly snapshots one heavily subdivided route.
+func BenchmarkDestinationSnapshotWithRouteChanges(b *testing.B) {
+	e, ids := buildMTPRouteStatusPerfFixture(b, 1)
+	r := e.aspRoutes
+	r.mu.Lock()
+	for pc := range uint32(4096) {
+		key := aspDerivedRangeKey{mtpRoute: ids[0], pointCode: pc}
+		r.derived[ids[0]][key] = aspDestinationStatus{availability: DestinationAvailable}
+	}
+	r.mu.Unlock()
+	stop := make(chan struct{})
+	changes := make(chan int, 1)
+	b.ReportAllocs()
+	go func() {
+		key := aspDerivedRangeKey{mtpRoute: ids[0]}
+		for n := 0; ; n++ {
+			select {
+			case <-stop:
+				changes <- n
+				return
+			default:
+			}
+			r.mu.Lock()
+			r.derived[ids[0]][key] = aspDestinationStatus{congested: n%2 == 0}
+			r.mu.Unlock()
+			runtime.Gosched()
+		}
+	}()
+	for b.Loop() {
+		_ = r.mtpDestinationStatuses()
+	}
+	close(stop)
+	b.ReportMetric(float64(<-changes)/b.Elapsed().Seconds(), "changes/s")
+}

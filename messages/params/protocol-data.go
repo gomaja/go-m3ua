@@ -5,6 +5,7 @@
 package params
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -101,30 +102,31 @@ func (p *ProtocolDataPayload) MarshalTo(b []byte) error {
 	return nil
 }
 
-// ParseProtocolDataPayload decodes given byte sequence as a M3UA ProtocolDataPayload.
+// ParseProtocolDataPayload borrows b for Data. Keep b unchanged while using it.
 func ParseProtocolDataPayload(b []byte) (*ProtocolDataPayload, error) {
-	p := &ProtocolDataPayload{}
-	if err := p.UnmarshalBinary(b); err != nil {
-		return nil, err
+	if len(b) < 12 {
+		return nil, ErrTooShortToParse
 	}
-	return p, nil
+	return &ProtocolDataPayload{
+		OriginatingPointCode: binary.BigEndian.Uint32(b[0:4]),
+		DestinationPointCode: binary.BigEndian.Uint32(b[4:8]),
+		ServiceIndicator:     b[8],
+		// RFC 4666 §3.3.1 specifies no receive error for unused NI bits.
+		NetworkIndicator:        pointcode.NetworkIndicator(b[9]),
+		MessagePriority:         b[10],
+		SignallingLinkSelection: b[11],
+		Data:                    b[12:],
+	}, nil
 }
 
-// UnmarshalBinary sets the values retrieved from byte sequence in a M3UA ProtocolDataPayload.
+// UnmarshalBinary decodes Protocol Data and owns the retained user octets.
 func (p *ProtocolDataPayload) UnmarshalBinary(b []byte) error {
-	l := len(b)
-	if l < 12 {
-		return ErrTooShortToParse
+	decoded, err := ParseProtocolDataPayload(b)
+	if err != nil {
+		return err
 	}
-
-	p.OriginatingPointCode = binary.BigEndian.Uint32(b[0:4])
-	p.DestinationPointCode = binary.BigEndian.Uint32(b[4:8])
-	p.ServiceIndicator = b[8]
-	// RFC 4666 §3.3.1 specifies no receive error for unused NI bits.
-	p.NetworkIndicator = pointcode.NetworkIndicator(b[9])
-	p.MessagePriority = b[10]
-	p.SignallingLinkSelection = b[11]
-	p.Data = b[12:]
+	*p = *decoded
+	p.Data = bytes.Clone(p.Data)
 	return nil
 }
 

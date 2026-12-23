@@ -516,35 +516,28 @@ func (r *aspRoutes) requiredCongestionRecipient(identity SGPIdentity) bool {
 	return ok && gateway.sgpSelection == RouteSelectionBroadcast
 }
 
-// validateMethodDataFrame is pure: raw precheck and final admission must not
-// count the same NIF message twice. Only the actual submission path records the
-// returned diagnostic. Scope/state checks retain their existing precedence.
-func (c *Association) validateMethodDataFrame(key ASKey, frame []byte) (*DataCongestionProfileMismatch, error) {
-	// Both callers already establish that this is DATA. Keep the complete typed
-	// framing checks while decoding the message and payload into local values;
-	// mandatory method validation must preserve the existing send byte budget.
-	var data messages.Data
-	if err := data.UnmarshalBinary(frame); err != nil {
-		if errors.Is(err, messages.ErrMissingParameter) {
-			return nil, ErrMissingProtocolData
-		}
+// validateDataAdmission rechecks live congestion at submission. Only the
+// routing label and original wire scope are immutable (RFC 4666 §3.3.1).
+func (c *Association) validateDataAdmission(key ASKey, admission dataAdmission) (*DataCongestionProfileMismatch, error) {
+	if err := c.validateMethodData(key, admission.payload); err != nil {
 		return nil, err
 	}
-	if data.ProtocolData == nil {
-		return nil, ErrMissingProtocolData
-	}
-	var payload params.ProtocolDataPayload
-	if err := payload.UnmarshalBinary(data.ProtocolData.Data); err != nil {
-		return nil, err
-	}
-	if err := c.validateMethodData(key, &payload); err != nil {
-		return nil, err
-	}
-	profile := c.congestionProfile(key)
-	if c.role != RoleSGP || profile.allowsPriority(payload.MessagePriority) {
+	if c.role != RoleSGP {
 		return nil, nil
 	}
-	return &DataCongestionProfileMismatch{AS: normalizeOutboundASKey(key), Scope: c.ssnmWireScope(data.NetworkAppearance, data.RoutingContext), Profile: profile, MessagePriority: payload.MessagePriority, Epoch: c.Epoch()}, nil
+	profile := c.congestionProfile(key)
+	priority := admission.payload.MessagePriority
+	if profile.allowsPriority(priority) {
+		return nil, nil
+	}
+	key = normalizeOutboundASKey(key)
+	var scope WireScope
+	if raw := admission.raw; raw != nil {
+		scope = c.ssnmWireScope(raw.NetworkAppearance, raw.RoutingContext)
+	} else {
+		scope = localCongestionScope(key)
+	}
+	return &DataCongestionProfileMismatch{AS: key, Scope: scope, Profile: profile, MessagePriority: priority, Epoch: c.Epoch()}, nil
 }
 
 func adaptMethodDestination(profile CongestionProfile, status aspDestinationStatus) aspDestinationStatus {

@@ -1,6 +1,8 @@
 package m3ua
 
 import (
+	"cmp"
+	"slices"
 	"sort"
 
 	"github.com/gomaja/go-sctp"
@@ -357,8 +359,8 @@ func (e *Endpoint) MTPRouteStatus(id MTPRouteID) (MTPRouteStatus, bool) {
 	}
 	routes := e.aspRoutes
 	routes.mu.RLock()
-	defer routes.mu.RUnlock()
 	if _, exists := routes.config.mtpRouteByID[id]; !exists {
+		routes.mu.RUnlock()
 		return MTPRouteStatus{}, false
 	}
 	associations := make([]AssociationID, 0)
@@ -367,13 +369,24 @@ func (e *Endpoint) MTPRouteStatus(id MTPRouteID) (MTPRouteStatus, bool) {
 			associations = append(associations, association.ID())
 		}
 	}
-	sort.Slice(associations, func(i, j int) bool { return associations[i] < associations[j] })
-
-	return MTPRouteStatus{
+	status := MTPRouteStatus{
 		MTPRoute:     id,
-		Destinations: sortedDestinationStatuses(routes.derived[id]),
+		Destinations: snapshotDestinationStatuses(routes.derived[id]),
 		Associations: associations,
-	}, true
+	}
+	routes.mu.RUnlock()
+	sortMTPRouteStatus(status)
+	return status, true
+}
+
+func sortMTPRouteStatus(status MTPRouteStatus) {
+	slices.Sort(status.Associations)
+	slices.SortFunc(status.Destinations, func(a, b MTPDestinationStatus) int {
+		if a.Destination.PointCode != b.Destination.PointCode {
+			return cmp.Compare(a.Destination.PointCode, b.Destination.PointCode)
+		}
+		return cmp.Compare(a.Destination.Mask, b.Destination.Mask)
+	})
 }
 
 // MTPRouteStatuses returns every configured ASP MTP Route in configuration
@@ -391,7 +404,6 @@ func (e *Endpoint) MTPRouteStatuses() []MTPRouteStatus {
 	}
 	routes := e.aspRoutes
 	routes.mu.RLock()
-	defer routes.mu.RUnlock()
 
 	associationsByRoute := make(map[MTPRouteID][]AssociationID, len(routes.config.mtpRoutes))
 	for association, eligible := range routes.associationEligibleRoutes {
@@ -403,11 +415,6 @@ func (e *Endpoint) MTPRouteStatuses() []MTPRouteStatus {
 			associationsByRoute[mtpRoute] = append(associationsByRoute[mtpRoute], id)
 		}
 	}
-	for mtpRoute := range associationsByRoute {
-		associations := associationsByRoute[mtpRoute]
-		sort.Slice(associations, func(i, j int) bool { return associations[i] < associations[j] })
-	}
-
 	statuses := make([]MTPRouteStatus, 0, len(routes.config.mtpRoutes))
 	for _, route := range routes.config.mtpRoutes {
 		associations := associationsByRoute[route.id]
@@ -416,9 +423,13 @@ func (e *Endpoint) MTPRouteStatuses() []MTPRouteStatus {
 		}
 		statuses = append(statuses, MTPRouteStatus{
 			MTPRoute:     route.id,
-			Destinations: sortedDestinationStatuses(routes.derived[route.id]),
+			Destinations: snapshotDestinationStatuses(routes.derived[route.id]),
 			Associations: associations,
 		})
+	}
+	routes.mu.RUnlock()
+	for _, status := range statuses {
+		sortMTPRouteStatus(status)
 	}
 	return statuses
 }

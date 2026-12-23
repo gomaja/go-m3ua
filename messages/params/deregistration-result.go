@@ -5,6 +5,7 @@
 package params
 
 import (
+	"bytes"
 	"fmt"
 )
 
@@ -64,7 +65,7 @@ func parseDeregResultPayloadAtDepth(b []byte, depth int) (*DeregResultPayload, e
 
 // UnmarshalBinary sets the values retrieved from byte sequence in a Param.
 func (d *DeregResultPayload) UnmarshalBinary(b []byte) error {
-	return d.unmarshalBinaryAtDepth(b, 0)
+	return d.unmarshalBinaryAtDepth(bytes.Clone(b), 0)
 }
 
 func (d *DeregResultPayload) unmarshalBinaryAtDepth(b []byte, depth int) error {

@@ -199,7 +199,7 @@ func TestTAckRetransmissionAddsOneUpAckDuplicateCredit(t *testing.T) {
 	}
 	unlock := holdASPTestLock(t, &c.tack.retryMu)
 	request := c.startTAck(messages.NewAspUp(nil, nil), requestAspUp)
-	if _, err := c.writeTAckControl(request, request.msg); err != nil {
+	if _, err := c.writeTAckControl(t.Context(), request, request.msg); err != nil {
 		t.Fatal(err)
 	}
 	unlock()
@@ -271,7 +271,7 @@ func TestUpAckCancelsBlockedRetransmissionBeforeAccounting(t *testing.T) {
 	c.signalWriter, c.controlTransport, c.transportCloser = nil, transport, transport.close
 	unlock := holdASPTestLock(t, &c.tack.retryMu)
 	request := c.startTAck(messages.NewAspUp(nil, nil), requestAspUp)
-	if _, err := c.writeTAckControl(request, request.msg); err != nil {
+	if _, err := c.writeTAckControl(t.Context(), request, request.msg); err != nil {
 		t.Fatal(err)
 	}
 	transport.mu.Lock()
@@ -329,7 +329,7 @@ func TestStoppedUpDoesNotCreateDuplicateCredit(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.setState(StateASPActive)
-	if n, err := c.writeTAckControl(request, request.msg); n != 0 || err != nil {
+	if n, err := c.writeTAckControl(t.Context(), request, request.msg); n != 0 || err != nil {
 		t.Fatalf("stopped write: %d %v", n, err)
 	}
 	if err := c.handleAspUpAck(messages.NewAspUpAck(nil, nil)); err != nil {
@@ -359,13 +359,13 @@ func TestOldUpSendOutcomeCannotCreditRestartedEpoch(t *testing.T) {
 				return m.MarshalLen(), nil
 			}
 			old := c.startTAck(messages.NewAspUp(nil, nil), requestAspUp)
-			written := startASPTestCall(func() error { _, err := c.writeTAckControl(old, old.msg); return err })
+			written := startASPTestCall(func() error { _, err := c.writeTAckControl(t.Context(), old, old.msg); return err })
 			awaitASPTestSend(t, entered, written, "old Up write")
 			fresh := c.startTAck(messages.NewAspUp(nil, nil), requestAspUp)
 			// Exercise only ledger generations: production's retryMu serializes these
 			// writes, but a fresh registration can retire the old ledger independently.
 			for range 2 {
-				if _, err := c.writeTAckControl(fresh, fresh.msg); err != nil {
+				if _, err := c.writeTAckControl(t.Context(), fresh, fresh.msg); err != nil {
 					t.Fatal(err)
 				}
 			}

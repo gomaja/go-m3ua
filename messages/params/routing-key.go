@@ -5,6 +5,7 @@
 package params
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -121,7 +122,7 @@ func parseRoutingKeyPayloadAtDepth(b []byte, depth int) (*RoutingKeyPayload, err
 
 // UnmarshalBinary sets the values retrieved from byte sequence in a Param.
 func (r *RoutingKeyPayload) UnmarshalBinary(b []byte) error {
-	return r.unmarshalBinaryAtDepth(b, 0)
+	return r.unmarshalBinaryAtDepth(bytes.Clone(b), 0)
 }
 
 func (r *RoutingKeyPayload) unmarshalBinaryAtDepth(b []byte, depth int) error {

@@ -119,14 +119,14 @@ func setupConnHBWithInitTimeout(t *testing.T, ctx context.Context, port int, cli
 
 	select {
 	case srvConn := <-srvConnChan:
-		// Production must buffer exactly one BEAT Ack token (see
-		// notifyBeatAck); the socket tests are the only place Dial- and
-		// Accept-built Associations are visible, so pin the capacity here to guard
-		// the constructors against a silent regression to unbuffered.
+		// Each round buffers an Ack that beats heartbeat() to its select.
+		// The channel can change concurrently on a heartbeat-enabled peer.
 		for name, c := range map[string]*Association{"ASP": cliConn, "SGP": srvConn} {
-			if cap(c.beatAckChan) != 1 {
-				t.Errorf("%s beatAckChan capacity = %d, want 1 (an Ack arriving before heartbeat() parks would be lost)",
-					name, cap(c.beatAckChan))
+			c.muBeat.RLock()
+			capacity := cap(c.beatAckChan)
+			c.muBeat.RUnlock()
+			if capacity != 1 {
+				t.Errorf("%s beatAckChan capacity = %d, want 1", name, capacity)
 			}
 		}
 		// Two Routing Contexts are coordinated, so each DATA has to name the

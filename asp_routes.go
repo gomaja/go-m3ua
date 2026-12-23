@@ -5,6 +5,7 @@
 package m3ua
 
 import (
+	"cmp"
 	"container/list"
 	"fmt"
 	"slices"
@@ -812,44 +813,59 @@ func (r *aspRoutes) mtpDestinationStatuses() []MTPDestinationStatus {
 	if r == nil {
 		return nil
 	}
+	// Copy only scalar values. No derived map may be consulted after unlock.
+	type entry struct {
+		pointCode uint32
+		mask      uint8
+		status    aspDestinationStatus
+	}
+	type routeSnapshot struct {
+		id  MTPRouteID
+		end int
+	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
 	count := 0
 	for _, destinations := range r.derived {
 		count += len(destinations)
 	}
-	statuses := make([]MTPDestinationStatus, 0, count)
-	for _, mtpRoute := range r.config.mtpRoutes {
-		statuses = append(statuses, sortedDestinationStatuses(r.derived[mtpRoute.id])...)
+	entries := make([]entry, 0, count)
+	routes := make([]routeSnapshot, 0, len(r.config.mtpRoutes))
+	for _, route := range r.config.mtpRoutes {
+		for key, status := range r.derived[route.id] {
+			entries = append(entries, entry{key.pointCode, key.mask, status})
+		}
+		routes = append(routes, routeSnapshot{route.id, len(entries)})
+	}
+	r.mu.RUnlock()
+
+	statuses := make([]MTPDestinationStatus, 0, len(entries))
+	for _, route := range routes {
+		group := entries[len(statuses):route.end]
+		slices.SortFunc(group, func(a, b entry) int {
+			if a.pointCode != b.pointCode {
+				return cmp.Compare(a.pointCode, b.pointCode)
+			}
+			return cmp.Compare(a.mask, b.mask)
+		})
+		for _, item := range group {
+			statuses = append(statuses, newMTPDestinationStatus(MTPDestination{
+				MTPRoute: route.id, PointCode: item.pointCode, Mask: item.mask,
+			}, item.status))
+		}
 	}
 	return statuses
 }
 
-// sortedDestinationStatuses builds one MTP Route's destinations, in
-// point-code then mask order, from that route's aspRoutes.derived set. The
-// returned slice is freshly built and owned by the caller. The caller must
-// already hold aspRoutes.mu for reading.
-func sortedDestinationStatuses(
-	derived map[aspDerivedRangeKey]aspDestinationStatus,
-) []MTPDestinationStatus {
-	keys := make([]aspDerivedRangeKey, 0, len(derived))
-	for key := range derived {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(first, second int) bool {
-		if keys[first].pointCode != keys[second].pointCode {
-			return keys[first].pointCode < keys[second].pointCode
-		}
-		return keys[first].mask < keys[second].mask
-	})
-	statuses := make([]MTPDestinationStatus, 0, len(keys))
-	for _, key := range keys {
+// snapshotDestinationStatuses copies one route under aspRoutes.mu. The
+// caller owns the values and sorts them after releasing the read lock.
+func snapshotDestinationStatuses(derived map[aspDerivedRangeKey]aspDestinationStatus) []MTPDestinationStatus {
+	statuses := make([]MTPDestinationStatus, 0, len(derived))
+	for key, status := range derived {
 		statuses = append(statuses, newMTPDestinationStatus(MTPDestination{
 			MTPRoute:  key.mtpRoute,
 			PointCode: key.pointCode,
 			Mask:      key.mask,
-		}, derived[key]))
+		}, status))
 	}
 	return statuses
 }

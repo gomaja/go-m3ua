@@ -342,8 +342,10 @@ func (c *Association) withSGPCongestionAdmission(ctx context.Context, key ASKey,
 			release()
 			return newDataNotSent(key, stream, ErrNoMTPRoute)
 		}
-		err = submit(decision)
-		release()
+		err = func() error {
+			defer release()
+			return submit(decision)
+		}()
 		if !errors.Is(err, ErrCongestionDecisionStale) {
 			return err
 		}

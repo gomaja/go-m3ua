@@ -10,12 +10,10 @@ import "context"
 // Application Server scope it names, and holds the delivery barrier for as long
 // as the caller keeps the returned release.
 //
-// The order is the contract. Withdrawal — ASP Inactive, ASP Down, an Override,
-// a loss of the association — marks the binding first and only then waits for
-// the barrier, because RFC 4666 Section 4.3.4.4 sends the acknowledgement
-// "after all traffic is halted". Admission is the mirror: it takes the barrier
-// and re-reads the binding under it, so a write that arrives after the mark is
-// refused, and a write admitted before it completes before the withdrawal does.
+// RFC 4666 §4.3.4.4 requires the SGP to halt traffic before acknowledging
+// withdrawal. SGP/IPSP admission rechecks the binding under its delivery
+// barrier. An ASP keeps its transfer read lock until submission finishes,
+// so the corresponding Ack cannot retire its scope in the meantime.
 func (c *Association) admitDataWrite(requested ASKey) (func(), error) {
 	return c.admitDataWriteContext(context.Background(), requested)
 }
@@ -24,12 +22,31 @@ func (c *Association) admitDataWriteContext(ctx context.Context, requested ASKey
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// RFC 4666 §§4.3.1, 4.3.4.4. Like endpoint selection, take the ASP
+	// barrier before reading state and membership, then hold it through
+	// sendMu and transport submission. A queued writer may have lost its RC.
+	if c.role == RoleASP {
+		if err := c.aspTransferMu.RLockContext(ctx); err != nil {
+			return nil, err
+		}
+		if !c.outboundDataActive() {
+			c.aspTransferMu.RUnlock()
+			return nil, ErrNotEstablished
+		}
+	}
 	binding, err := c.resolveOutboundDataBinding(normalizeOutboundASKey(requested))
+	if err == nil && !c.outboundASKeyActive(binding) {
+		err = ErrRoutingContextNotActive
+	}
+	if c.role == RoleASP {
+		if err != nil {
+			c.aspTransferMu.RUnlock()
+			return nil, err
+		}
+		return c.aspTransferMu.RUnlock, nil
+	}
 	if err != nil {
 		return nil, err
-	}
-	if !c.outboundASKeyActive(binding) {
-		return nil, ErrRoutingContextNotActive
 	}
 	return c.lockOutboundDataScopeForKeyContext(ctx, binding)
 }

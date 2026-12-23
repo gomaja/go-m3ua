@@ -131,7 +131,7 @@ func (c *Association) RegisterRoutingKeys(ctx context.Context, registrations ...
 	requestWritten := false
 	completed := false
 	defer func() { c.endRegistrationResponseCorrelation(requestWritten, completed) }()
-	if _, err := c.writeSignalFrameObserved(messages.NewRegistrationRequest(parameters...), nil, true, applicationWrite, nil, nil, nil, tracking); err != nil {
+	if _, err := c.writeSignalFrameObserved(ctx, messages.NewRegistrationRequest(parameters...), nil, true, applicationWrite, nil, nil, nil, tracking); err != nil {
 		return nil, err
 	}
 	requestWritten = true
@@ -251,7 +251,7 @@ func (c *Association) DeregisterApplicationServers(ctx context.Context, keys ...
 		tracking.callerContextError = true
 		return nil, err
 	}
-	if _, err := c.writeSignalFrameObserved(messages.NewDeregistrationRequest(params.NewRoutingContext(routingContexts...)), nil, true, applicationWrite, nil, nil, nil, tracking); err != nil {
+	if _, err := c.writeSignalFrameObserved(ctx, messages.NewDeregistrationRequest(params.NewRoutingContext(routingContexts...)), nil, true, applicationWrite, nil, nil, nil, tracking); err != nil {
 		return nil, err
 	}
 	requestWritten = true

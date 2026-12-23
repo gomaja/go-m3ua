@@ -90,10 +90,14 @@ func (c *Association) handleData(ctx context.Context, data *messages.Data, raw [
 		c.sendErrForMessage(data, raw, ErrFailedToPeelOff)
 		return
 	}
-	if err := message.protocolData.UnmarshalBinary(data.ProtocolData.Data); err != nil {
+	// The receive frame already belongs to this delivery. Borrow its user
+	// octets rather than making a second payload-sized copy.
+	payload, err := params.ParseProtocolDataPayload(data.ProtocolData.Data)
+	if err != nil {
 		c.sendErrForMessage(data, raw, ErrFailedToPeelOff)
 		return
 	}
+	message.protocolData = *payload
 
 	// RFC 4666 §§1.4.3.2 and 3.3.1 exclude MTP3 management from DATA.
 	// For every role, discard it and report Invalid Parameter Value (§3.8.1),

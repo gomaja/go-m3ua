@@ -6,11 +6,13 @@ package m3ua
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gomaja/go-ctxsync"
 	"github.com/gomaja/go-m3ua/messages"
 	"github.com/gomaja/go-m3ua/messages/params"
 )
@@ -85,15 +87,46 @@ type pendingRequest struct {
 	routingContextOmitted bool
 	stop                  chan struct{}
 	result                chan error
+	timerOnce             sync.Once
 	stopOnce              sync.Once
 	resultOnce            sync.Once
 	writeMu               sync.Mutex
 	write                 *pendingControlWrite
+	// Each ASP Active group progresses from nil through individual transport
+	// attempts to acceptedActive. T(ack) resends never reset that evidence.
+	activeSubmission atomic.Pointer[activeSendAttempt]
 	// failure is visible before stop closes, including to an initial write
 	// that cancellation prevents from being submitted.
 	failure atomic.Pointer[error]
 	// shutdownCancelled records the request outcome independently of later teardown.
 	shutdownCancelled atomic.Bool
+}
+
+// An Ack can race the return from sendmsg (RFC 4666 §4.3.4.3). Interrupt
+// only the matching attempt and use its actual outcome. Closing done publishes
+// accepted even if the writer has already moved on to another attempt.
+type activeSendAttempt struct {
+	cancel   context.CancelFunc
+	done     chan struct{}
+	accepted bool
+}
+
+var acceptedActive = &activeSendAttempt{accepted: true}
+
+func (p *pendingRequest) awaitingActiveSubmission() bool {
+	return p.kind == requestAspActive && p.activeSubmission.Load() != acceptedActive
+}
+
+func (a *activeSendAttempt) confirm() error {
+	if a == nil || a == acceptedActive {
+		return nil
+	}
+	a.cancel()
+	<-a.done
+	if !a.accepted {
+		return errDuplicateASPActiveAck
+	}
+	return nil
 }
 
 // tackRetransmitter resends unacknowledged ASPSM/ASPTM requests until their Ack
@@ -116,7 +149,7 @@ type tackRetransmitter struct {
 	// writes remain independent. A restart or orderly termination can wait
 	// for an already-started old request to leave the wire, cancel the rest, and
 	// then send the new epoch's first request without an old retry overtaking it.
-	retryMu sync.Mutex
+	retryMu ctxsync.Mutex
 	pending map[messages.M3UA]*pendingRequest
 	// acknowledgedASPTM retains the ASPTM scopes acknowledged during the current
 	// SCTP association epoch, with Inactive history retired per reactivated scope.
@@ -141,7 +174,7 @@ type tackRetransmitter struct {
 	aspDownAcksOutstanding uint64
 	// Serializes an ASP Down write and its count update with Ack classification.
 	// An Ack may arrive before the sending goroutine resumes from SendMsg.
-	aspDownDeliveryMu sync.Mutex
+	aspDownDeliveryMu ctxsync.Mutex
 	// awaitingAspUp rejects ASPTM Acks after SCTP restart or a shared-ASPSM
 	// peer withdrawal until a fresh ASP-Up procedure completes. Stream 0 has
 	// no request identifier with which an old ASPTM Ack could otherwise be
@@ -175,38 +208,23 @@ func (c *Association) tackInterval() time.Duration {
 	return DefaultTAck
 }
 
-// startTAck begins retransmitting msg every T(ack) until stopTAck is called for
-// the matching acknowledgement, the association closes, or the retry budget is
-// exhausted.
-//
-// Retransmission is deliberately bounded. The RFC's "until it receives an ASP
-// Up Ack message", and its ASP Down, ASP Active and ASP Inactive counterparts,
-// is unbounded, but an ASP that resends forever against a peer that will never
-// answer just adds load to a network already in trouble; the budget converts a
-// silent hang into a reportable failure. TAckRetries configures it.
-func (c *Association) startTAck(msg messages.M3UA, ackFor requestKind) *pendingRequest {
-	return c.startTAckRequest(msg, ackFor, false)
-}
-
 // startTAckRequest distinguishes ShutdownContext's own withdrawal from every
 // other registration, including explicit Down/Inactive requests of the same type.
-func (c *Association) startTAckRequest(msg messages.M3UA, ackFor requestKind, shutdownOwned bool) *pendingRequest {
+func (c *Association) startTAckRequest(ctx context.Context, msg messages.M3UA, ackFor requestKind, shutdownOwned bool) *pendingRequest {
 	if c.tack == nil {
 		return nil
 	}
 	req := c.prepareTAckRequest(msg, ackFor, shutdownOwned)
 	if shutdownOwned {
-		c.tack.retryMu.Lock()
+		if err := c.tack.retryMu.LockContext(ctx); err != nil {
+			req.finish(err)
+			return req
+		}
+		defer c.tack.retryMu.Unlock()
 	}
 	c.tack.mu.Lock()
-	registered := c.registerTAckLocked(msg, req, ackFor, shutdownOwned)
+	c.registerTAckLocked(msg, req, ackFor, shutdownOwned)
 	c.tack.mu.Unlock()
-	if shutdownOwned {
-		c.tack.retryMu.Unlock()
-	}
-	if registered {
-		go c.runTAck(req, ackFor)
-	}
 	return req
 }
 
@@ -221,7 +239,7 @@ func (c *Association) prepareTAckRequest(msg messages.M3UA, ackFor requestKind, 
 		result: make(chan error, 1),
 	}
 	if err != nil {
-		// Production callers hand startTAck one of the package's four concrete
+		// Production callers register one of the package's four concrete
 		// request types, all of which have already been constructed and validated.
 		// Still fail closed for a custom M3UA implementation: sharing the original
 		// after its snapshot failed would recreate the very race this clone closes.
@@ -339,9 +357,12 @@ func (c *Association) writePendingControl(ctx context.Context, request *pendingR
 		tracking.requests = append(tracking.requests, request)
 	}
 	if c.tack == nil || request == nil {
-		return c.writeControlUntilStopped(message, nil, nil, tracking)
+		return c.writeControlUntilStopped(ctx, message, nil, nil, tracking)
 	}
-	n, err := c.submitPendingControl(request, message, tracking)
+	n, err := c.submitPendingControl(ctx, request, message, tracking)
+	if err != nil && tracking != nil && errors.Is(err, ctx.Err()) {
+		tracking.callerContextError = true
+	}
 	// failure is private until the retiring handler completes publication.
 	// Join outside retryMu: the handler needs that fence before committing.
 	if err == nil && request.failure.Load() != nil {
@@ -353,19 +374,25 @@ func (c *Association) writePendingControl(ctx context.Context, request *pendingR
 // submitPendingControl only submits transport work. Internal entry actions may
 // hold muState, and the dispatcher may be committing a withdrawal; neither may
 // join its publication. The request's result remains private until completion.
-func (c *Association) submitPendingControl(request *pendingRequest, message messages.M3UA, observation ...*aspRequestContext) (int, error) {
+func (c *Association) submitPendingControl(ctx context.Context, request *pendingRequest, message messages.M3UA, observation ...*aspRequestContext) (int, error) {
 	if c.tack == nil || request == nil {
-		return c.writeControl(message)
+		return c.writeControlUntilStopped(ctx, message, nil, nil, observation...)
 	}
-	c.tack.retryMu.Lock()
-	var n int
-	var err error
+	if err := c.tack.retryMu.LockContext(ctx); err != nil {
+		return 0, err
+	}
+	defer c.tack.retryMu.Unlock()
 	select {
 	case <-request.stop:
+		return 0, nil
 	default:
-		n, err = c.writeTAckControl(request, message, observation...)
 	}
-	c.tack.retryMu.Unlock()
+	n, err := c.writeTAckControl(ctx, request, message, observation...)
+	// RFC 4666 §§4.3.4.1–4.3.4.4. Register before sending so a fast Ack
+	// matches, but start each group's interval only after its own submission.
+	if err == nil && n > 0 {
+		c.armTAck(request)
+	}
 	return n, err
 }
 
@@ -376,7 +403,7 @@ func (c *Association) submitPendingControl(request *pendingRequest, message mess
 // internal Up copies must not earn credit: their Acks retain ordinary
 // handling rather than leave traffic falsely active. Public WriteSignal refuses
 // procedure messages with ErrProcedureMessage before submission.
-func (c *Association) writeTAckControl(req *pendingRequest, message messages.M3UA, observation ...*aspRequestContext) (n int, err error) {
+func (c *Association) writeTAckControl(ctx context.Context, req *pendingRequest, message messages.M3UA, observation ...*aspRequestContext) (n int, err error) {
 	if req.kind == requestAspUp {
 		c.tack.mu.Lock()
 		current := req.aspUpEpoch == c.tack.aspUpEpoch
@@ -394,7 +421,7 @@ func (c *Association) writeTAckControl(req *pendingRequest, message messages.M3U
 			c.tack.mu.Unlock()
 		}()
 	}
-	return c.writeControlUntilStopped(message, req.stop, req, observation...)
+	return c.writeControlUntilStopped(ctx, message, req.stop, req, observation...)
 }
 
 func (p *pendingRequest) acknowledge() {
@@ -416,6 +443,18 @@ func (p *pendingRequest) finish(err error) {
 		p.stopRetries()
 		p.result <- err
 		close(p.result)
+	})
+}
+
+// An immediate Ack may already have retired the request by the time the
+// transport returns. Each pending request owns at most one retry loop.
+func (c *Association) armTAck(req *pendingRequest) {
+	req.timerOnce.Do(func() {
+		select {
+		case <-req.stop:
+		default:
+			go c.runTAck(req, req.kind)
+		}
 	})
 }
 
@@ -446,7 +485,7 @@ func (c *Association) runTAck(req *pendingRequest, kind requestKind) {
 		default:
 		}
 
-		_, err := c.writeTAckControl(req, req.msg)
+		_, err := c.writeTAckControl(context.Background(), req, req.msg)
 		c.tack.retryMu.Unlock()
 		if err != nil {
 			// The association is going away; monitor() will act on the write
@@ -508,34 +547,56 @@ func (c *Association) validateTAckRoutingContexts(kind requestKind, acknowledged
 		return nil
 	}
 
+	// Original scopes are immutable. Never hold the inventory lock while
+	// resolving a transport outcome. sendMu serializes transport attempts.
 	c.tack.mu.Lock()
-	defer c.tack.mu.Unlock()
 	requests := c.pendingRequestsLocked(kind)
+	c.tack.mu.Unlock()
 	if len(requests) == 0 {
 		return nil
 	}
-	if acknowledged == nil {
+	// RFC 4666 §4.3.4.3 allows independent activations and partial Acks.
+	// Prefer an accepted write for each scope. Confirming a speculative
+	// match would interrupt a later, overlapping send waiting for space.
+	var attempt *activeSendAttempt
+	matches := func(covers func(*pendingRequest) bool) bool {
+		var fallback *activeSendAttempt
 		for _, req := range requests {
-			if req.routingContextOmitted || req.routingContexts == nil {
-				return nil
+			if !covers(req) {
+				continue
 			}
+			if kind != requestAspActive {
+				return true
+			}
+			submission := req.activeSubmission.Load()
+			if submission == acceptedActive {
+				return true
+			}
+			if submission != nil {
+				fallback = submission
+			}
+		}
+		if fallback == nil {
+			return false
+		}
+		attempt = fallback
+		return true
+	}
+	if acknowledged == nil {
+		if matches(func(req *pendingRequest) bool {
+			return req.routingContextOmitted || req.routingContexts == nil
+		}) {
+			return attempt.confirm()
 		}
 		return ErrMissingRoutingContext
 	}
 
 	var offending []uint32
 	for _, rtCtx := range acknowledged.RoutingContexts() {
-		known := false
-		for _, req := range requests {
-			if req.routingContexts == nil {
-				known = true
-				break
-			}
-			if _, ok := req.routingContexts[rtCtx]; ok {
-				known = true
-				break
-			}
-		}
+		known := matches(func(req *pendingRequest) bool {
+			_, named := req.routingContexts[rtCtx]
+			return req.routingContexts == nil || named
+		})
 		if !known {
 			offending = append(offending, rtCtx)
 		}
@@ -543,7 +604,7 @@ func (c *Association) validateTAckRoutingContexts(kind requestKind, acknowledged
 	if len(offending) > 0 {
 		return NewInvalidRoutingContextError(offending...)
 	}
-	return nil
+	return attempt.confirm()
 }
 
 // acknowledgeTAck retires the portion of an outstanding request an Ack
@@ -597,6 +658,9 @@ func (c *Association) claimTAckAcknowledgementLocked(kind requestKind, acknowled
 	result := pendingTAckAcknowledgement{}
 	for _, entry := range requests {
 		req := entry.request
+		if req.awaitingActiveSubmission() {
+			continue
+		}
 		matched := false
 		if acknowledged == nil {
 			matched = req.routingContextOmitted || req.routingContexts == nil
@@ -932,6 +996,9 @@ func (c *Association) isRepeatedASPTMAcknowledgementForScope(kind requestKind, a
 	c.tack.mu.Lock()
 	defer c.tack.mu.Unlock()
 	for _, request := range c.pendingRequestsLocked(kind) {
+		if kind == requestAspActive && request.activeSubmission.Load() == nil {
+			continue
+		}
 		if kind == requestAspInactive && wireRoutingContext == nil {
 			return false
 		}

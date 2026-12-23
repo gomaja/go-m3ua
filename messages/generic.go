@@ -75,11 +75,11 @@ func ParseGeneric(b []byte) (*Generic, error) {
 // UnmarshalBinary sets the values retrieved from byte sequence in a M3UA common header.
 func (g *Generic) UnmarshalBinary(b []byte) error {
 	*g = Generic{}
-	var err error
-	g.Header, err = ParseHeader(b)
-	if err != nil {
+	header := &Header{}
+	if err := header.UnmarshalBinary(b); err != nil {
 		return err
 	}
+	g.Header = header
 
 	prs, err := params.ParseMultiParams(g.Header.Payload)
 	if err != nil {
