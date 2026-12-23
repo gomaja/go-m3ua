@@ -6,6 +6,7 @@ package m3ua
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -154,7 +155,7 @@ func TestStoppedDoubleExchangeDownDoesNotExpectAnAck(t *testing.T) {
 	a, _ := newDoubleExchangeIPSPForTest(t)
 	stopped := make(chan struct{})
 	close(stopped)
-	n, err := a.writeControlUntilStopped(messages.NewAspDown(nil), stopped, nil)
+	n, err := a.writeControlUntilStopped(t.Context(), messages.NewAspDown(nil), stopped, nil)
 	if err != nil || n != 0 {
 		t.Fatalf("stopped Down returned %d, %v", n, err)
 	}
@@ -202,5 +203,91 @@ func TestTAckStoppedAfterNoWaitDoesNotStartBlockingSend(t *testing.T) {
 	a.runTAck(request, requestAspUp)
 	if calls := transport.blocking.Load(); calls != 0 {
 		t.Fatalf("stopped retry started %d blocking sends", calls)
+	}
+}
+
+// RFC 4666 §4.3.4.3 permits independent activations. An Ack for the first
+// write must not interrupt a second write that covers the same AS.
+func TestASPActiveAckPrefersAcceptedOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second []uint32
+	}{
+		{"explicit", []uint32{1}, []uint32{1, 2}},
+		{"repeat", []uint32{1}, []uint32{1}},
+		{"omitted", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range 50 { // vary pending map iteration order
+				c, _ := newTestConn(t, StateASPInactive, RoleASP)
+				if tc.first == nil {
+					setInventoryRoutingContexts(&c.cfg.ApplicationServers, nil)
+				}
+				c.noteNoRoutingContextsAcked()
+				c.cfg.TAck, c.cfg.ControlWriteTimeout = time.Hour, time.Hour
+				buffer := newFullSendBuffer()
+				buffer.firstErr = nil
+				c.signalWriter = nil
+				c.controlTransport, c.transportCloser = buffer, buffer.close
+				if err := c.ActivateRoutingContexts(tc.first...); err != nil {
+					t.Fatal(err)
+				}
+				c.tack.mu.Lock()
+				first := c.pendingRequestsLocked(requestAspActive)
+				c.tack.mu.Unlock()
+				if len(first) != 1 {
+					t.Fatalf("first activation registered %d requests", len(first))
+				}
+
+				buffer.firstErr = syscall.EAGAIN
+				second := startASPTestCall(func() error { return c.ActivateRoutingContexts(tc.second...) })
+				awaitASPTestSend(t, buffer.waiting, second, "overlapping buffer wait")
+				ack := func(rcs []uint32) error {
+					var rc *params.Param
+					if rcs != nil {
+						rc = params.NewRoutingContext(rcs...)
+					}
+					return c.handleAspActiveAck(messages.NewAspActiveAck(nil, rc, nil))
+				}
+				handler := startASPTestCall(func() error { return ack(tc.first) })
+				if err := handler.wait(t, "Ack while second activation is blocked"); err != nil {
+					t.Fatalf("iteration %d: Ack for accepted activation: %v", i, err)
+				}
+				if err := receiveASPTest(t, first[0].result, "first activation completion"); err != nil {
+					t.Fatal(err)
+				}
+				granted := c.routingContextAcked(1)
+				if tc.first == nil {
+					granted = c.contextlessASAcked()
+				}
+				c.tack.mu.Lock()
+				pending := c.pendingRequestsLocked(requestAspActive)
+				intact := len(pending) == 1 && pending[0] != first[0] && len(pending[0].remaining) == len(tc.second)
+				c.tack.mu.Unlock()
+				if !granted || c.routingContextAcked(2) || !intact {
+					t.Fatalf("iteration %d: first granted=%v, RC2 granted=%v, second intact=%v", i, granted, c.routingContextAcked(2), intact)
+				}
+
+				close(buffer.space)
+				if err := second.wait(t, "overlapping submission"); err != nil {
+					t.Fatal(err)
+				}
+				frames := buffer.waitedFrames()
+				if len(buffer.waiting) != 0 || len(frames) != 1 {
+					t.Fatalf("second buffer wait restarted %d times, sent %d frames", len(buffer.waiting), len(frames))
+				}
+				msg, err := messages.Parse(frames[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				active, ok := msg.(*messages.AspActive)
+				if !ok || !slices.Equal(active.RoutingContext.RoutingContexts(), tc.second) {
+					t.Fatalf("second frame = %v, want ASP Active for %v", msg, tc.second)
+				}
+				if err := ack(tc.second); err != nil || c.pendingTAck() != 0 || len(tc.second) == 2 && !c.routingContextAcked(2) {
+					t.Fatalf("second Ack: err=%v, pending=%d, RC2 granted=%v", err, c.pendingTAck(), c.routingContextAcked(2))
+				}
+			}
+		})
 	}
 }

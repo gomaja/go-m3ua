@@ -5,6 +5,7 @@
 package params
 
 import (
+	"bytes"
 	"fmt"
 )
 
@@ -66,7 +67,7 @@ func parseRegistrationResultPayloadAtDepth(b []byte, depth int) (*RegistrationRe
 
 // UnmarshalBinary sets the values retrieved from byte sequence in a Param.
 func (d *RegistrationResultPayload) UnmarshalBinary(b []byte) error {
-	return d.unmarshalBinaryAtDepth(b, 0)
+	return d.unmarshalBinaryAtDepth(bytes.Clone(b), 0)
 }
 
 func (d *RegistrationResultPayload) unmarshalBinaryAtDepth(b []byte, depth int) error {

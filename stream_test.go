@@ -378,7 +378,7 @@ func TestOutboundSignalStreamUsesProtocolDataSLS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := conn.outboundDataStream(decoded)
+			got, _, err := conn.outboundDataStream(decoded)
 			if err != nil {
 				t.Fatal(err)
 			}

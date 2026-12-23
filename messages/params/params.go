@@ -5,6 +5,7 @@
 package params
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -306,7 +307,7 @@ func (p *Param) MarshalTo(b []byte) error {
 	return nil
 }
 
-// Parse decodes given byte sequence as a M3UA Param.
+// Parse borrows b for the parameter value. Keep b unchanged while using it.
 func Parse(b []byte) (*Param, error) {
 	p := &Param{}
 	if err := p.unmarshalBinaryAtDepth(b, 0); err != nil {
@@ -317,7 +318,11 @@ func Parse(b []byte) (*Param, error) {
 
 // UnmarshalBinary sets the values retrieved from byte sequence in a M3UA Param.
 func (p *Param) UnmarshalBinary(b []byte) error {
-	return p.unmarshalBinaryAtDepth(b, 0)
+	if err := p.unmarshalBinaryAtDepth(b, 0); err != nil {
+		return err
+	}
+	p.Data = bytes.Clone(p.Data)
+	return nil
 }
 
 func (p *Param) unmarshalBinaryAtDepth(b []byte, depth int) error {
@@ -559,7 +564,7 @@ func MarshalMultiParams(params []*Param) ([]byte, error) {
 	return b, nil
 }
 
-// ParseMultiParams decodes multiple Params at a time.
+// ParseMultiParams borrows b for all values. Keep b unchanged while using them.
 //
 // This is easy and useful but slower than decoding one by one.
 // When you don't know the number of Params, this is the only way to decode them.

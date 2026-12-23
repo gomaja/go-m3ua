@@ -29,26 +29,33 @@ func TestDUPUSendRequiresSingleUnmaskedDestination(t *testing.T) {
 						if builder == "generic" {
 							msg = messages.New(1, messages.MsgClassSSNM, messages.MsgTypeDestinationUserPartUnavailable, rc, apc, cause)
 						}
-						// Codecs retain captures with lists and masks. Empty APC was already
-						// refused by parameter serialization before send admission.
 						raw, codecErr := msg.MarshalBinary()
-						if test.name != "empty" {
+						switch {
+						case test.name == "empty":
+							if !errors.Is(codecErr, params.ErrInvalidLength) {
+								t.Fatalf("empty codec: %v", codecErr)
+							}
+						case !test.valid && builder == "typed":
+							if !errors.Is(codecErr, params.ErrInvalidValue) {
+								t.Fatalf("typed codec: %v", codecErr)
+							}
+						default:
 							if codecErr != nil {
 								t.Fatal(codecErr)
 							}
 							decoded, err := messages.Parse(raw)
-							if err != nil {
-								t.Fatal(err)
+							if !test.valid {
+								if !errors.Is(err, params.ErrInvalidValue) {
+									t.Fatalf("invalid generic DUPU: %v", err)
+								}
+							} else {
+								if err != nil {
+									t.Fatal(err)
+								}
+								if roundTrip, err := decoded.MarshalBinary(); err != nil || string(roundTrip) != string(raw) {
+									t.Fatalf("DUPU round trip: err=%v, got=%x, want=%x", err, roundTrip, raw)
+								}
 							}
-							roundTrip, err := decoded.MarshalBinary()
-							if err != nil {
-								t.Fatal(err)
-							}
-							if string(roundTrip) != string(raw) {
-								t.Fatal("capture did not round-trip")
-							}
-						} else if !errors.Is(codecErr, params.ErrInvalidLength) {
-							t.Fatalf("empty codec: %v", codecErr)
 						}
 						var err error
 						switch path {

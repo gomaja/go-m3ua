@@ -61,7 +61,7 @@ func (e *Error) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (e *Error) MarshalTo(b []byte) error {
-	if err := requireParameter(e.ErrorCode, "Error Code"); err != nil {
+	if err := e.validateParameters(); err != nil {
 		return err
 	}
 	if len(b) < e.MarshalLen() {
@@ -165,7 +165,16 @@ func (e *Error) UnmarshalBinary(b []byte) error {
 			e.Others = append(e.Others, pr)
 		}
 	}
-	return requireParameter(e.ErrorCode, "Error Code")
+	return e.validateParameters()
+}
+
+func (e *Error) validateParameters() error {
+	return validateParameterFields(e.Others,
+		parameterField{e.ErrorCode, params.ErrorCode, "Error Code"},
+		parameterField{e.RoutingContext, params.RoutingContext, ""},
+		parameterField{e.NetworkAppearance, params.NetworkAppearance, ""},
+		parameterField{e.AffectedPointCode, params.AffectedPointCode, ""},
+		parameterField{e.DiagnosticInformation, params.DiagnosticInformation, ""})
 }
 
 // SetLength sets the length in Length field.

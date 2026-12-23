@@ -5,6 +5,7 @@
 package messages_test
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"testing"
@@ -25,8 +26,8 @@ import (
 //  1. Parse never panics, whatever the input.
 //  2. A message that parses must marshal back without panicking, and must
 //     report a MarshalLen consistent with what it produces.
-//  3. Re-parsing that output must succeed and yield the same message type --
-//     a decoder that accepts its own output is the minimum bar for interop.
+//  3. Re-parsing preserves all typed fields, including unknown extensions,
+//     and every original parameter value, including repeated parameters.
 
 // seeds covers every message the library defines plus the malformed shapes that
 // have historically broken parsers: truncated headers, absurd length fields,
@@ -205,10 +206,34 @@ func FuzzParse(f *testing.F) {
 		if err != nil {
 			t.Fatalf("re-parsing our own MarshalBinary output failed: %v (input %x -> %x)", err, data, b)
 		}
-		if got, want := again.MessageTypeName(), msg.MessageTypeName(); got != want {
-			t.Errorf("round trip changed message type: %q -> %q", want, got)
+		// MarshalBinary normalizes the header length, padding and known
+		// field order. The typed parameters (including Others) must agree.
+		if !reflect.DeepEqual(msg, again) {
+			t.Fatalf("round trip changed %T: %x -> %x", msg, data, b)
+		}
+		if !reflect.DeepEqual(parameterValues(t, data), parameterValues(t, b)) {
+			t.Fatalf("round trip changed parameter contents: %x -> %x", data, b)
 		}
 	})
+}
+
+// RFC 4666 §3.2 permits reordering different tags. Retain the order and
+// multiplicity within each tag, including opaque and nested parameter data.
+func parameterValues(t *testing.T, wire []byte) map[uint16][][]byte {
+	t.Helper()
+	header, err := messages.ParseHeader(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parameters, err := params.ParseMultiParams(header.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := make(map[uint16][][]byte)
+	for _, p := range parameters {
+		values[p.Tag] = append(values[p.Tag], p.Data)
+	}
+	return values
 }
 
 // FuzzParseParams targets the parameter decoder directly. Parameters carry the
@@ -264,6 +289,10 @@ func FuzzParseParams(f *testing.F) {
 			b, err := p.MarshalBinary()
 			if err != nil {
 				continue
+			}
+			again, err := params.Parse(b)
+			if err != nil || again.Tag != p.Tag || !bytes.Equal(again.Data, p.Data) {
+				t.Fatalf("parameter %#04x changed during round trip: %v", p.Tag, err)
 			}
 			if got := p.MarshalLen(); got != len(b) {
 				t.Errorf("Param.MarshalLen() = %d, but MarshalBinary produced %d bytes", got, len(b))

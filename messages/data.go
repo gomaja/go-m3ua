@@ -5,6 +5,7 @@
 package messages
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/gomaja/go-m3ua/messages/params"
@@ -162,10 +163,11 @@ func (d *Data) marshalToStaged(b []byte) error {
 	return d.Header.MarshalTo(b)
 }
 
-// ParseData decodes given byte sequence as a Data.
+// ParseData borrows b for the header and parameter values. Keep b unchanged
+// for the lifetime of the message or use UnmarshalBinary for owned storage.
 func ParseData(b []byte) (*Data, error) {
 	d := &Data{}
-	if err := d.UnmarshalBinary(b); err != nil {
+	if err := d.decodeData(b, false); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -173,11 +175,18 @@ func ParseData(b []byte) (*Data, error) {
 
 // UnmarshalBinary sets the values retrieved from byte sequence in a M3UA common header.
 func (d *Data) UnmarshalBinary(b []byte) error {
+	return d.decodeData(b, true)
+}
+
+func (d *Data) decodeData(b []byte, own bool) error {
 	*d = Data{}
 	var err error
-	d.Header, err = parseTypedHeader(b, MsgClassTransfer, MsgTypePayloadData)
+	d.Header, err = parseBorrowedTypedHeader(b, MsgClassTransfer, MsgTypePayloadData)
 	if err != nil {
 		return err
+	}
+	if own {
+		d.Header.Payload = bytes.Clone(d.Header.Payload)
 	}
 
 	prs, err := params.ParseMultiParams(d.Header.Payload)
@@ -216,7 +225,7 @@ func (d *Data) UnmarshalBinary(b []byte) error {
 }
 
 func (d *Data) validateParameters() error {
-	if err := requireParameter(d.ProtocolData, "Protocol Data"); err != nil {
+	if err := requireParameter(d.ProtocolData, params.ProtocolData, "Protocol Data"); err != nil {
 		return err
 	}
 

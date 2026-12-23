@@ -72,7 +72,7 @@ type ParseOptions struct {
 }
 
 // ParseWithOptions decodes the given bytes with explicit receive-side
-// compatibility policy. With zero options it is identical to Parse.
+// compatibility policy. As with Parse, DATA may borrow b for its lifetime.
 func ParseWithOptions(b []byte, options ParseOptions) (M3UA, error) {
 	if options.Tolerator == nil {
 		return Parse(b)

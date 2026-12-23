@@ -108,7 +108,8 @@ func MarshalBinary(m M3UA) ([]byte, error) {
 	return b, nil
 }
 
-// Parse decodes the given bytes.
+// Parse decodes the given bytes. DATA borrows b for its parameter values
+// and payload. Keep b unchanged while using the result.
 // This function checks the Message Class and Message Type and chooses the appropriate type.
 func Parse(b []byte) (M3UA, error) {
 	if len(b) < 4 {
@@ -122,6 +123,12 @@ func Parse(b []byte) (M3UA, error) {
 		m = &Generic{}
 	}
 
+	if data, ok := m.(*Data); ok {
+		if err := data.decodeData(b, false); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
 	if err := m.UnmarshalBinary(b); err != nil {
 		return nil, err
 	}

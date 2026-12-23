@@ -15,21 +15,21 @@ import (
 	"github.com/gomaja/go-sctp"
 )
 
-// competingActivationSender keeps DATA blocked after the cancelled Active's
-// transport call returns. It exercises both public send paths without a socket.
+// competingActivationSender keeps BEAT Ack blocked after the cancelled Active's
+// transport call returns. It exercises the shared control send path without a socket.
 type competingActivationSender struct {
-	first, cancelled, releaseFirst, data, releaseData chan struct{}
-	firstOnce, dataOnce                               sync.Once
+	first, cancelled, releaseFirst, beat, releaseBeat chan struct{}
+	firstOnce, beatOnce                               sync.Once
 }
 
 func (s *competingActivationSender) SendMsg(b []byte, opts sctp.SendOptions) (int, error) {
 	return s.SendMsgContext(context.Background(), b, opts)
 }
 func (s *competingActivationSender) SendMsgContext(ctx context.Context, b []byte, opts sctp.SendOptions) (int, error) {
-	if isPayloadData(b) {
-		s.dataOnce.Do(func() { close(s.data) })
+	if b[2] == messages.MsgClassASPSM && b[3] == messages.MsgTypeHeartbeatAck {
+		s.beatOnce.Do(func() { close(s.beat) })
 		select {
-		case <-s.releaseData:
+		case <-s.releaseBeat:
 			return len(b), nil
 		case <-ctx.Done():
 			return 0, ctx.Err()
@@ -51,7 +51,7 @@ func (s *competingActivationSender) SendMsgContext(ctx context.Context, b []byte
 }
 
 // heldActivationMarshal parks the independent writer after it acquires
-// retryMu, allowing DATA to acquire sendMu before that writer continues.
+// retryMu, allowing BEAT Ack to acquire sendMu before that writer continues.
 type heldActivationMarshal struct {
 	messages.M3UA
 	entered, proceed chan struct{}
@@ -68,27 +68,25 @@ func TestInactiveAckJoinDoesNotWaitForCompetingWriters(t *testing.T) {
 	c.endpoint = methodEndpointForTest(t, RoleASP, uint8(CongestionNationalWithoutPriorities), 3)
 	c.cfg.TAck = time.Hour
 	c.noteRoutingContextsAcked(params.NewRoutingContext(1, 2))
-	sender := &competingActivationSender{first: make(chan struct{}), cancelled: make(chan struct{}), releaseFirst: make(chan struct{}), data: make(chan struct{}), releaseData: make(chan struct{})}
+	sender := &competingActivationSender{first: make(chan struct{}), cancelled: make(chan struct{}), releaseFirst: make(chan struct{}), beat: make(chan struct{}), releaseBeat: make(chan struct{})}
 	c.signalWriter = nil
 	c.controlTransport = sender
-	var releaseFirst, releaseData sync.Once
+	var releaseFirst, releaseBeat sync.Once
 	unblockFirst := func() { releaseFirst.Do(func() { close(sender.releaseFirst) }) }
-	unblockData := func() { releaseData.Do(func() { close(sender.releaseData) }) }
-	defer unblockData()
+	unblockBeat := func() { releaseBeat.Do(func() { close(sender.releaseBeat) }) }
+	defer unblockBeat()
 	defer unblockFirst()
 	first := messages.NewAspActive(nil, params.NewRoutingContext(1), nil)
 	request := c.startTAck(first, requestAspActive)
 	firstDone := make(chan error, 1)
 	go func() { _, err := c.writePendingControl(context.Background(), request, first); firstDone <- err }()
 	<-sender.first
-	deadline := time.Now().Add(time.Hour)
-	c.applicationWriteDeadline.Store(&deadline)
-	dataCtx, cancelData := context.WithDeadline(context.Background(), deadline)
-	defer cancelData()
-	dataDone := make(chan error, 1)
+	// An unrelated BEAT Ack holds sendMu without holding aspTransferMu (unlike
+	// direct DATA, which now participates in the mandatory withdrawal drain).
+	beatDone := make(chan error, 1)
 	go func() {
-		_, err := c.WriteDataContext(dataCtx, DataRequest{AS: associationConfigASKey(c.cfg, 2), ProtocolData: simpleProtocolData("independent")})
-		dataDone <- err
+		_, err := c.writeControl(heartbeatAckForTest())
+		beatDone <- err
 	}()
 	// Pause the cancelled request's completion snapshot. This lets the test
 	// establish the competing locks before allowing the handler to join it.
@@ -115,9 +113,9 @@ func TestInactiveAckJoinDoesNotWaitForCompetingWriters(t *testing.T) {
 		t.Fatal("RC1's cancelled transport call did not return")
 	}
 	select {
-	case <-sender.data:
+	case <-sender.beat:
 	case <-time.After(time.Second):
-		t.Fatal("DATA did not enter the transport")
+		t.Fatal("BEAT Ack did not enter the transport")
 	}
 	// Only RC1 has used retryMu so far. Observe its release before starting
 	// RC2, whose MarshalTo barrier then proves which writer owns the mutex.
@@ -150,7 +148,7 @@ func TestInactiveAckJoinDoesNotWaitForCompetingWriters(t *testing.T) {
 	}
 	if c.sendMu.TryLock() {
 		c.sendMu.Unlock()
-		t.Fatal("fixture precondition: DATA does not hold sendMu")
+		t.Fatal("fixture precondition: BEAT Ack does not hold sendMu")
 	}
 	unblockSecond()
 	unblockJoin()
@@ -160,14 +158,14 @@ func TestInactiveAckJoinDoesNotWaitForCompetingWriters(t *testing.T) {
 		reported = ind.Kind == ManagementASPWithdrawal
 	case <-time.After(250 * time.Millisecond):
 	}
-	unblockData()
+	unblockBeat()
 	if err := <-handled; err != nil {
 		t.Fatal(err)
 	}
 	if err := <-firstDone; !errors.Is(err, ErrASPProcedureSuperseded) {
 		t.Fatalf("cancelled Active error=%v", err)
 	}
-	if err := <-dataDone; err != nil {
+	if err := <-beatDone; err != nil {
 		t.Fatal(err)
 	}
 	if err := <-secondDone; err != nil {
@@ -176,7 +174,7 @@ func TestInactiveAckJoinDoesNotWaitForCompetingWriters(t *testing.T) {
 	// Retire the independent request after its unblocked transport attempt.
 	c.cancelTAckRequest(secondRequest)
 	if !reported {
-		t.Fatal("withdrawal report waited for unrelated DATA and activation after its cancelled call returned")
+		t.Fatal("withdrawal report waited for unrelated BEAT Ack and activation after its cancelled call returned")
 	}
 }
 

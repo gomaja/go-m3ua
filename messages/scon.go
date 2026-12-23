@@ -63,7 +63,7 @@ func (s *SignallingCongestion) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (s *SignallingCongestion) MarshalTo(b []byte) error {
-	if err := requireParameter(s.AffectedPointCode, "Affected Point Code"); err != nil {
+	if err := s.validateParameters(); err != nil {
 		return err
 	}
 	if len(b) < s.MarshalLen() {
@@ -174,7 +174,17 @@ func (s *SignallingCongestion) UnmarshalBinary(b []byte) error {
 			s.Others = append(s.Others, pr)
 		}
 	}
-	return requireParameter(s.AffectedPointCode, "Affected Point Code")
+	return s.validateParameters()
+}
+
+func (s *SignallingCongestion) validateParameters() error {
+	return validateParameterFields(s.Others,
+		parameterField{s.AffectedPointCode, params.AffectedPointCode, "Affected Point Code"},
+		parameterField{s.NetworkAppearance, params.NetworkAppearance, ""},
+		parameterField{s.RoutingContext, params.RoutingContext, ""},
+		parameterField{s.ConcernedDestination, params.ConcernedDestination, ""},
+		parameterField{s.CongestionIndications, params.CongestionIndications, ""},
+		parameterField{s.InfoString, params.InfoString, ""})
 }
 
 // SetLength sets the length in Length field.

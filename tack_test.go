@@ -17,6 +17,19 @@ import (
 	"github.com/gomaja/go-m3ua/messages/params"
 )
 
+// startTAck models an already transmitted request in acknowledgement and
+// retry fixtures. Production arms retries only in submitPendingControl.
+func (c *Association) startTAck(msg messages.M3UA, kind requestKind) *pendingRequest {
+	req := c.startTAckRequest(context.Background(), msg, kind, false)
+	if req != nil && req.failure.Load() == nil {
+		if kind == requestAspActive {
+			req.activeSubmission.Store(acceptedActive)
+		}
+		c.armTAck(req)
+	}
+	return req
+}
+
 type tackMessageProbe struct {
 	raw        []byte
 	entered    chan struct{}

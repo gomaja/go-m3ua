@@ -499,24 +499,6 @@ func (c *Association) allowHeartbeat() {
 	})
 }
 
-// notifyBeatAck hands a validated M3UA BEAT Ack to the heartbeat goroutine.
-//
-// beatAckChan has capacity 1 so an Ack that completes its round trip before
-// heartbeat() reaches its select — the goroutine can be descheduled between
-// writing the BEAT and parking — is buffered rather than lost; a lost token
-// would let T(beat) expire and tear down a healthy association. The send must
-// still never block: if BEAT is disabled, or heartbeat() has exited on context
-// cancellation, or a duplicate Ack arrives while a token is already pending,
-// there is nobody to receive. Dropping the surplus token is harmless because
-// T(beat) remains the authority on peer liveness, whereas blocking here would
-// wedge the dispatch goroutine for this message indefinitely.
-func (c *Association) notifyBeatAck() {
-	select {
-	case c.beatAckChan <- struct{}{}:
-	default:
-	}
-}
-
 // sendErr safely sends an error on errChan, aborting if the association is closed.
 func (c *Association) sendErr(err error) {
 	select {
@@ -879,8 +861,6 @@ func (c *Association) handleReceivedSignals(ctx context.Context, m3 messages.M3U
 	case *messages.HeartbeatAck:
 		if err := c.handleHeartbeatAck(msg); err != nil {
 			c.sendErrForMessage(msg, raw, err)
-		} else {
-			c.notifyBeatAck()
 		}
 		c.sendState(stateUnchanged)
 		// Management

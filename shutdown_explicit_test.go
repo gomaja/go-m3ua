@@ -403,7 +403,7 @@ func TestShutdownOwnedBoundaryRetiresRequestsBeforePeerRefusal(t *testing.T) {
 	a.tack.mu.Lock()
 	a.tack.peerDownSuperseded = true
 	a.tack.mu.Unlock()
-	request := a.startTAckRequest(messages.NewAspInactive(nil, nil), requestAspInactive, true)
+	request := a.startTAckRequest(t.Context(), messages.NewAspInactive(nil, nil), requestAspInactive, true)
 	if err := receiveASPTest(t, request.result, "peer withdrawal refusal"); !errors.Is(err, ErrASPProcedureSuperseded) || errors.Is(err, ErrOrderlyShutdown) {
 		t.Fatalf("withdrawal error = %v", err)
 	}

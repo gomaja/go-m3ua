@@ -367,7 +367,7 @@ func TestShutdownWriteFailureStopsTAckAndCloses(t *testing.T) {
 func TestShutdownDownEntryDoesNotRestartAspUp(t *testing.T) {
 	conn, sent := newTestConn(t, StateASPInactive, RoleASP)
 	conn.terminating.Store(true)
-	conn.startTAckRequest(messages.NewAspDown(nil), requestAspDown, true)
+	conn.startTAckRequest(t.Context(), messages.NewAspDown(nil), requestAspDown, true)
 	if conn.pendingTAck() != 1 {
 		t.Fatal("shutdown-owned Down was not registered")
 	}

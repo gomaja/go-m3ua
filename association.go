@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"sort"
@@ -104,7 +105,7 @@ type Association struct {
 	muState *sync.RWMutex
 	// role is the immutable RFC 4666 endpoint role on this association.
 	role Role
-	// aspTransferMu keeps a selected ASP MTP-TRANSFER write ordered before a
+	// aspTransferMu keeps direct and endpoint-selected ASP DATA ordered before a
 	// concurrent loss of the Association or its active Application Server scope.
 	aspTransferMu ctxsync.RWMutex
 	// state is to see the current state
@@ -213,7 +214,7 @@ type Association struct {
 	// broadcast that can be missed when a fast transition wins the scheduler.
 	beatStart     chan struct{}
 	beatStartOnce sync.Once
-	// muBeat guards beatData: heartbeat() registers it, while the dispatch
+	// muBeat guards beatData and beatAckChan for one round. The dispatch
 	// goroutine's handleHeartbeatAck compares the peer's echo against it.
 	muBeat sync.RWMutex
 	// beatData is the Heartbeat Data of the BEAT awaiting its Ack; empty
@@ -583,7 +584,7 @@ func newAssociationWithTrafficModePolicy(role Role, cfg *AssociationConfig, traf
 		releaseCompleted:       make(chan struct{}),
 		errChan:                make(chan error),
 		dataChan:               make(chan *DataMessage, dataQueueSize),
-		beatAckChan:            make(chan struct{}, 1), // see notifyBeatAck: buffers an Ack that beats heartbeat() to its select
+		beatAckChan:            make(chan struct{}, 1), // replaced for each BEAT under muBeat
 		beatStart:              make(chan struct{}),
 		destinations:           newDestinations(),
 		tack:                   newTAckRetransmitter(),
@@ -982,22 +983,24 @@ func (c *Association) WriteSignal(m3 messages.M3UA) (n int, err error) {
 // writeControl writes a message the library sends on its own behalf. It waits
 // for send-buffer space rather than failing on it; see writeControlFrame.
 func (c *Association) writeControl(m3 messages.M3UA) (n int, err error) {
-	return c.writeControlUntilStopped(m3, nil, nil)
+	return c.writeControlUntilStopped(context.Background(), m3, nil, nil)
 }
 
 // writeControlUntilStopped carries a pending procedure's stop signal to the
 // serialized transport boundary (RFC 4666 §4.3.4.1–§4.3.4.4).
-func (c *Association) writeControlUntilStopped(m3 messages.M3UA, stopped <-chan struct{}, request *pendingRequest, observation ...*aspRequestContext) (n int, err error) {
+func (c *Association) writeControlUntilStopped(ctx context.Context, m3 messages.M3UA, stopped <-chan struct{}, request *pendingRequest, observation ...*aspRequestContext) (n int, err error) {
 	var tracking *aspRequestContext
 	if len(observation) != 0 {
 		tracking = observation[0]
 	}
 	if _, isASPDown := m3.(*messages.AspDown); !isASPDown || c.tack == nil || !c.isIPSPDoubleExchange() {
-		return c.writeSignalFrameObserved(m3, nil, true, libraryWrite, stopped, request, nil, tracking)
+		return c.writeSignalFrameObserved(ctx, m3, nil, true, libraryWrite, stopped, request, nil, tracking)
 	}
-	c.tack.aspDownDeliveryMu.Lock()
+	if err := c.tack.aspDownDeliveryMu.LockContext(ctx); err != nil {
+		return 0, err
+	}
 	defer c.tack.aspDownDeliveryMu.Unlock()
-	n, err = c.writeSignalFrameObserved(m3, nil, true, libraryWrite, stopped, request, nil, tracking)
+	n, err = c.writeSignalFrameObserved(ctx, m3, nil, true, libraryWrite, stopped, request, nil, tracking)
 	if err == nil && n > 0 {
 		c.tack.mu.Lock()
 		c.tack.aspDownAcksOutstanding++
@@ -1088,11 +1091,13 @@ const (
 // wait: closing the SCTP association releases any write parked in the poller
 // before the descriptor goes.
 func (c *Association) writeControlFrame(frame []byte, info *sctp.SndInfo, stopped <-chan struct{}, request *pendingRequest, bindings ...queueCongestionBinding) (bool, error) {
-	return c.writeControlFrameObserved(frame, info, stopped, request, nil, bindings...)
+	return c.writeControlFrameObserved(context.Background(), frame, info, stopped, request, nil, bindings...)
 }
 
-func (c *Association) writeControlFrameObserved(frame []byte, info *sctp.SndInfo, stopped <-chan struct{}, request *pendingRequest, tracking *aspRequestContext, bindings ...queueCongestionBinding) (submitted bool, resultErr error) {
-	c.sendMu.Lock()
+func (c *Association) writeControlFrameObserved(parent context.Context, frame []byte, info *sctp.SndInfo, stopped <-chan struct{}, request *pendingRequest, tracking *aspRequestContext, bindings ...queueCongestionBinding) (submitted bool, resultErr error) {
+	if err := c.sendMu.LockContext(parent); err != nil {
+		return false, err
+	}
 	defer c.sendMu.Unlock()
 	// Entry and cancellation share the request's short lock. The completion
 	// signal belongs only to this call, before any other writer can run.
@@ -1119,9 +1124,10 @@ func (c *Association) writeControlFrameObserved(frame []byte, info *sctp.SndInfo
 	defer c.finishSCONSubmission(submission)
 	transport := c.controlSender()
 	send := transport.SendMsg
-	parent := context.Background()
 	if submission != nil {
 		parent = submission.ctx
+	}
+	if parent.Done() != nil {
 		send = func(b []byte, opts sctp.SendOptions) (int, error) { return transport.SendMsgContext(parent, b, opts) }
 	}
 	if stopped != nil {
@@ -1136,7 +1142,12 @@ func (c *Association) writeControlFrameObserved(frame []byte, info *sctp.SndInfo
 			}
 		}()
 		defer func() { close(finished); <-joined; cancel() }()
-		send = func(b []byte, opts sctp.SendOptions) (int, error) { return transport.SendMsgContext(ctx, b, opts) }
+		send = func(b []byte, opts sctp.SendOptions) (int, error) {
+			if request != nil && request.awaitingActiveSubmission() {
+				return request.sendInitialActive(ctx, transport, b, opts)
+			}
+			return transport.SendMsgContext(ctx, b, opts)
+		}
 	}
 	cancelledSend := func(err error) bool {
 		if !errors.Is(err, context.Canceled) {
@@ -1198,6 +1209,31 @@ func (c *Association) writeControlFrameObserved(frame []byte, info *sctp.SndInfo
 		return false, ErrRoutingContextNotActive
 	}
 	return !cancelled, err
+}
+
+// SendMsgContext reports success if SCTP accepted the entire frame, even
+// when cancellation races sendmsg (RFC 6458 §3.1.4). If an Ack interrupted
+// a buffer wait before acceptance, keep the same watchdog and request alive.
+func (p *pendingRequest) sendInitialActive(ctx context.Context, transport controlSender, frame []byte, opts sctp.SendOptions) (int, error) {
+	for {
+		attemptCtx, cancel := context.WithCancel(ctx)
+		attempt := &activeSendAttempt{cancel: cancel, done: make(chan struct{})}
+		p.activeSubmission.Store(attempt)
+		n, err := transport.SendMsgContext(attemptCtx, frame, opts)
+		if err == nil && n != len(frame) {
+			err = io.ErrShortWrite
+		}
+		attempt.accepted = err == nil
+		if attempt.accepted {
+			p.activeSubmission.Store(acceptedActive)
+		}
+		close(attempt.done)
+		interrupted := errors.Is(err, context.Canceled) && attemptCtx.Err() != nil && ctx.Err() == nil
+		cancel()
+		if !interrupted {
+			return n, err
+		}
+	}
 }
 
 // writeMandatoryControls writes one ordered control batch. The queue-backed
@@ -1359,6 +1395,9 @@ func marshalSignal(m3 messages.M3UA) ([]byte, error) {
 	}
 	buf := make([]byte, n)
 	if err := m3.MarshalTo(buf); err != nil {
+		if _, ok := m3.(*messages.DestinationUserPartUnavailable); ok && errors.Is(err, params.ErrInvalidValue) {
+			return nil, errors.Join(ErrInvalidParameterValue, err)
+		}
 		return nil, fmt.Errorf("failed to create %T: %w", m3, err)
 	}
 	return buf, nil
@@ -1393,10 +1432,10 @@ func (c *Association) writeSignal(m3 messages.M3UA, enforceTrafficScope bool, or
 }
 
 func (c *Association) writeSignalFrame(m3 messages.M3UA, buf []byte, enforceTrafficScope bool, origin writeOrigin, stopped <-chan struct{}, request *pendingRequest, resolvedDataScope *ASKey, bindings ...queueCongestionBinding) (int, error) {
-	return c.writeSignalFrameObserved(m3, buf, enforceTrafficScope, origin, stopped, request, resolvedDataScope, nil, bindings...)
+	return c.writeSignalFrameObserved(context.Background(), m3, buf, enforceTrafficScope, origin, stopped, request, resolvedDataScope, nil, bindings...)
 }
 
-func (c *Association) writeSignalFrameObserved(m3 messages.M3UA, buf []byte, enforceTrafficScope bool, origin writeOrigin, stopped <-chan struct{}, request *pendingRequest, resolvedDataScope *ASKey, tracking *aspRequestContext, bindings ...queueCongestionBinding) (n int, err error) {
+func (c *Association) writeSignalFrameObserved(ctx context.Context, m3 messages.M3UA, buf []byte, enforceTrafficScope bool, origin writeOrigin, stopped <-chan struct{}, request *pendingRequest, resolvedDataScope *ASKey, tracking *aspRequestContext, bindings ...queueCongestionBinding) (n int, err error) {
 	if origin == libraryWrite {
 		c.controlWritesPending.Add(1)
 		defer c.controlWritesPending.Add(-1)
@@ -1438,17 +1477,17 @@ func (c *Association) writeSignalFrameObserved(m3 messages.M3UA, buf []byte, enf
 	}
 	// RFC 4666 §3.4.5 permits exactly one unmasked DUPU destination.
 	// Check the encoded message so caller-built headers and serializers use
-	// the same send admission. Codecs remain able to retain captured lists.
+	// the same send admission as the typed codec.
 	if isSSNM(buf) && buf[3] == messages.MsgTypeDestinationUserPartUnavailable {
 		decoded, parseErr := messages.Parse(buf)
+		if errors.Is(parseErr, params.ErrInvalidValue) {
+			return 0, errors.Join(ErrInvalidParameterValue, parseErr)
+		}
 		if parseErr != nil {
 			return 0, parseErr
 		}
 		d := decoded.(*messages.DestinationUserPartUnavailable)
 		if !validDUPUUserCause(d.UserCause.UserIdentity(), d.UserCause.UnavailabilityCause()) {
-			return 0, ErrInvalidParameterValue
-		}
-		if d.AffectedPointCode.AffectedPointCodeCount() != 1 || d.AffectedPointCode.AffectedPointCodeMasks()[0] != 0 {
 			return 0, ErrInvalidParameterValue
 		}
 	}
@@ -1485,6 +1524,10 @@ func (c *Association) writeSignalFrameObserved(m3 messages.M3UA, buf []byte, enf
 		}
 		defer c.finishSCONSubmission(submission)
 		transportAttempted = true
+		if request != nil && request.kind == requestAspActive {
+			// A synchronous signalWriter can deliver the peer Ack inline.
+			request.activeSubmission.Store(acceptedActive)
+		}
 		n, err := c.signalWriter(m3)
 		if err != nil {
 			tracking.observeRelease(c)
@@ -1502,13 +1545,22 @@ func (c *Association) writeSignalFrameObserved(m3 messages.M3UA, buf []byte, enf
 
 	if origin == libraryWrite {
 		var submitted bool
-		submitted, err = c.writeControlFrameObserved(buf, &sctpInfo, stopped, request, tracking, bindings...)
+		submitted, err = c.writeControlFrameObserved(ctx, buf, &sctpInfo, stopped, request, tracking, bindings...)
 		transportAttempted = submitted
 		if !submitted && err == nil {
 			return 0, nil
 		}
 	} else {
-		c.sendMu.Lock()
+		if ctx != nil && ctx.Done() != nil {
+			if err = c.sendMu.LockContext(ctx); err != nil {
+				if tracking != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					tracking.callerContextError = true
+				}
+				return 0, err
+			}
+		} else {
+			c.sendMu.Lock()
+		}
 		// ShutdownContext claims terminating before its first sendMu acquisition.
 		// RFC 4666 §4.9(a) withdraws ASPIA, optional DEREG, then ASPDN. A REG
 		// that passed entry admission cannot follow a withdrawal on stream 0.
@@ -1522,17 +1574,27 @@ func (c *Association) writeSignalFrameObserved(m3 messages.M3UA, buf []byte, enf
 			if err == nil {
 				transportAttempted = true
 				options := sctp.SendOptions{Info: &sctpInfo, NoWait: c.applicationWriteDeadline.Load() == nil}
-				if submission == nil {
-					_, err = c.controlSender().SendMsg(buf, options)
-					if err != nil {
-						tracking.observeRelease(c)
-					}
-				} else {
+				switch {
+				case submission != nil:
 					_, err = c.controlSender().SendMsgContext(submission.ctx, buf, options)
 					if err != nil {
 						tracking.observeRelease(c)
 					}
 					err = sconSubmissionError(submission, err)
+				case ctx != nil && ctx.Done() != nil:
+					_, err = c.controlSender().SendMsgContext(ctx, buf, options)
+					if err != nil {
+						if tracking != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+							tracking.callerContextError = true
+						} else {
+							tracking.observeRelease(c)
+						}
+					}
+				default:
+					_, err = c.controlSender().SendMsg(buf, options)
+					if err != nil {
+						tracking.observeRelease(c)
+					}
 				}
 				c.finishSCONSubmission(submission)
 			}
@@ -2035,29 +2097,33 @@ func (c *Association) Abort() error {
 	// SHUTDOWN. Its Conn.Abort must run concurrently to overtake that wait.
 	// RFC 9260 Sections 9.1 and 11.1.4; RFC 6458 Section 4.1.7.
 	if c.sctpConn != nil {
-		go func() {
-			<-c.done
-			if c.closingAbortive.Load() {
-				return
-			}
-			select {
-			case <-c.gracefulReleaseStarted:
-			case <-c.releaseCompleted:
-				return
-			}
-			select {
-			case <-c.releaseCompleted:
-				return
-			default:
-			}
-			c.abortOvertakeOnce.Do(func() {
-				c.abortOvertakeStarted.Store(true)
-				_ = c.abortTransport()
-			})
-		}()
+		go c.abortGracefulRelease()
 	}
 	_, err := c.endWith(ErrAssociationAborted, true)
 	return err
+}
+
+// abortGracefulRelease interrupts the SCTP handshake without replacing
+// the cause already selected by closeOnce (RFC 9260 §§9.1, 9.2, 11.1.4).
+func (c *Association) abortGracefulRelease() {
+	<-c.done
+	if c.closingAbortive.Load() {
+		return
+	}
+	select {
+	case <-c.gracefulReleaseStarted:
+	case <-c.releaseCompleted:
+		return
+	}
+	select {
+	case <-c.releaseCompleted:
+		return
+	default:
+	}
+	c.abortOvertakeOnce.Do(func() {
+		c.abortOvertakeStarted.Store(true)
+		_ = c.abortTransport()
+	})
 }
 
 // Done returns a channel closed when the association ends, for whatever reason.
@@ -3709,7 +3775,8 @@ func (c *Association) Shutdown() error {
 }
 
 // ShutdownContext is Shutdown with caller-controlled cancellation.
-// Cancellation stops the outstanding T(ack) request and still releases SCTP.
+// Cancellation stops the outstanding T(ack) request and interrupts a pending
+// SCTP shutdown with ABORT, which can discard queued data (RFC 9260 §11.1.4).
 // If the association ends some other way before or while it runs -- Close,
 // Abort, a failure, or its cancelled lifetime context -- ShutdownContext
 // stops and returns what Err reports. A call made while another
@@ -3762,6 +3829,12 @@ func (c *Association) ShutdownContext(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+	// Only the shutdown owner can cut short the transport's grace period.
+	// An unresponsive peer may have closed its receive window (RFC 9260 §9.2).
+	if c.sctpConn != nil || c.transportAborter != nil {
+		stopAbort := context.AfterFunc(ctx, c.abortGracefulRelease)
+		defer stopAbort()
+	}
 	if err := ctx.Err(); err != nil {
 		return c.finishTermination(ctx, err)
 	}
@@ -3773,12 +3846,25 @@ func (c *Association) ShutdownContext(ctx context.Context) error {
 		return c.releaseAfterWithdrawal()
 	}
 
-	state := c.State()
-	if c.isIPSPDoubleExchange() {
-		state = c.localIPSPStateValue()
+	withdrawActive := c.aspProcedureMode(aspProcedureInactive) == ASPProcedureAutomatic
+	withdrawUp := c.aspProcedureMode(aspProcedureDown) == ASPProcedureAutomatic
+	if !withdrawActive && !withdrawUp {
+		return c.releaseAfterWithdrawal()
 	}
-	if state == StateASPActive &&
-		c.aspProcedureMode(aspProcedureInactive) == ASPProcedureAutomatic {
+
+	// An automatic entry action can hold muState across a blocked send.
+	// Interrupt it through normal teardown (RFC 4666 §4.9), which releases
+	// SCTP before taking muState. Join only after dropping the read lock,
+	// and disarm before withdrawal takes over cancellation and error ordering.
+	cancelled := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() {
+		cancelled <- c.finishTermination(ctx, ctx.Err())
+	})
+	state := c.IPSPState().TrafficToLocal
+	if !stop() {
+		return <-cancelled
+	}
+	if withdrawActive && state == StateASPActive {
 		routingContext := asConfigRoutingContextParam(c.cfg.ApplicationServers)
 		if c.isIPSPDoubleExchange() {
 			routingContext = c.configuredLocalRoutingContextParam()
@@ -3792,8 +3878,7 @@ func (c *Association) ShutdownContext(ctx context.Context) error {
 		}
 	}
 
-	if (state == StateASPActive || state == StateASPInactive) &&
-		c.aspProcedureMode(aspProcedureDown) == ASPProcedureAutomatic {
+	if withdrawUp && (state == StateASPActive || state == StateASPInactive) {
 		request, err := c.beginASPDown(ctx, true)
 		if err == nil {
 			err = c.waitTAck(ctx, request)

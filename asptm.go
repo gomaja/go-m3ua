@@ -5,6 +5,7 @@
 package m3ua
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -35,7 +36,7 @@ func (c *Association) beginASPActive(routingContext *params.Param) ([]*pendingRe
 		return nil, err
 	}
 	for _, request := range pending {
-		if _, err := c.submitPendingControl(request, request.msg); err != nil {
+		if _, err := c.submitPendingControl(context.Background(), request, request.msg); err != nil {
 			for _, started := range pending {
 				c.cancelTAckRequest(started)
 			}
@@ -103,11 +104,6 @@ func (c *Association) startASPActive(routingContext *params.Param) ([]*pendingRe
 	}
 	c.tack.mu.Unlock()
 	acknowledgement.complete()
-	if registered {
-		for _, request := range pending {
-			go c.runTAck(request, requestAspActive)
-		}
-	}
 	return pending, nil
 }
 
@@ -200,7 +196,7 @@ func (c *Association) beginASPInactive(ctx context.Context, routingContext *para
 
 func (c *Association) beginASPInactiveRequest(ctx context.Context, routingContext *params.Param, shutdownOwned bool) (*pendingRequest, error) {
 	aspInactive := messages.NewAspInactive(routingContext.Copy(), nil)
-	request := c.startTAckRequest(aspInactive, requestAspInactive, shutdownOwned)
+	request := c.startTAckRequest(ctx, aspInactive, requestAspInactive, shutdownOwned)
 	if _, err := c.writePendingControl(ctx, request, aspInactive); err != nil {
 		c.cancelTAckRequest(request)
 		return nil, err
@@ -307,10 +303,12 @@ func (c *Association) outboundRoutingContexts(routingContexts []uint32) (*params
 // setBeatData registers the Heartbeat Data whose echo the next BEAT Ack must
 // carry. heartbeat() and the dispatch goroutine run concurrently, so all
 // access goes through muBeat.
-func (c *Association) setBeatData(data []byte) {
+func (c *Association) setBeatData(data []byte) <-chan struct{} {
 	c.muBeat.Lock()
+	defer c.muBeat.Unlock()
 	c.beatData = data
-	c.muBeat.Unlock()
+	c.beatAckChan = make(chan struct{}, 1)
+	return c.beatAckChan
 }
 
 // currentBeatData returns the outstanding Heartbeat Data, or an empty slice
@@ -321,19 +319,13 @@ func (c *Association) currentBeatData() []byte {
 	return c.beatData
 }
 
-// consumeBeatData clears the outstanding Heartbeat Data, reporting whether
-// this call was the one that cleared it. An Ack answers exactly one BEAT, so
-// the echo is retired the moment it is accepted: leaving it registered would
-// let a peer replay a captured Ack to satisfy every later T(beat) and keep a
-// dead link looking alive indefinitely.
-func (c *Association) consumeBeatData() bool {
+// retireBeat expires only this round, including on write failure or shutdown.
+func (c *Association) retireBeat(round <-chan struct{}) {
 	c.muBeat.Lock()
-	defer c.muBeat.Unlock()
-	if len(c.beatData) == 0 {
-		return false
+	if c.beatAckChan == round {
+		c.beatData = nil
 	}
-	c.beatData = nil
-	return true
+	c.muBeat.Unlock()
 }
 
 // heartbeat runs the RFC 4666 M3UA BEAT/BEAT Ack liveness loop. SCTP
@@ -359,26 +351,28 @@ func (c *Association) heartbeat(ctx context.Context) {
 		}
 		// Register the expected echo before the BEAT can reach the wire, so
 		// an Ack racing straight back is never compared against stale data.
-		c.setBeatData(data)
+		round := c.setBeatData(data)
 		sentAt := time.Now()
 		if _, err := c.writeControl(
 			messages.NewHeartbeat(params.NewHeartbeatData(data)),
 		); err != nil {
+			c.retireBeat(round)
 			c.sendErr(ErrFailedToWriteSignal)
 			return
 		}
 
-		// wait for response
+		// A buffered reply belongs only to this round. Retire the echo
+		// before considering other peer traffic or waiting for the interval.
 		select {
 		case <-ctx.Done():
+			c.retireBeat(round)
 			return
 		case <-c.done:
+			c.retireBeat(round)
 			return
-		case _, ok := <-c.beatAckChan: // got valid BEAT response from peer
-			if !ok {
-				return
-			}
-		case <-time.After(c.hb.Timer): // timer expired
+		case <-round:
+		case <-time.After(c.hb.Timer):
+			c.retireBeat(round)
 			// RFC 4666 Section 4.3.4.6: "If no Heartbeat Ack message (or any
 			// other M3UA message) is received from the M3UA peer within
 			// 2*T(beat), the remote M3UA peer is considered unavailable."
@@ -630,6 +624,12 @@ func (c *Association) handleAspActiveAck(aspAcAck *messages.AspActiveAck) error 
 		return NewUnexpectedMessageError(aspAcAck)
 	}
 
+	// Check submission before State can wait behind an automatic entry
+	// action sending the rest of the batch (RFC 4666 §4.3.4.3).
+	if err := c.validateTAckRoutingContexts(requestAspActive, aspAcAck.RoutingContext); err != nil {
+		return err
+	}
+
 	// ASP-INACTIVE is where the first Ack lands, but not the only place an Ack
 	// is legitimate. Activation is per Routing Context — Section 4.3.4.3 has the
 	// SGP answer "For the Application Servers for which the ASP can be
@@ -659,9 +659,6 @@ func (c *Association) handleAspActiveAck(aspAcAck *messages.AspActiveAck) error 
 	// somebody else's RC would otherwise take our data path active on the
 	// strength of a message that was never about us.
 	if err := c.validateLocalRoutingContext(aspAcAck.RoutingContext); err != nil {
-		return err
-	}
-	if err := c.validateTAckRoutingContexts(requestAspActive, aspAcAck.RoutingContext); err != nil {
 		return err
 	}
 
@@ -1250,6 +1247,16 @@ func (c *Association) stateForAcknowledgedRoutingContexts() State {
 	c.muAckedRCs.RLock()
 	defer c.muAckedRCs.RUnlock()
 	if !c.ackedRCsScoped {
+		// An unscoped ACTIVE state grants all configured memberships until
+		// the peer overrides them individually (RFC 4666 §4.3.4.3).
+		if c.role == RoleASP && current == StateASPActive && len(c.overriddenRCs) != 0 && !c.hasConfiguredLocalContextlessAS() {
+			for _, rc := range c.configuredLocalRoutingContexts() {
+				if _, overridden := c.overriddenRCs[rc]; !overridden {
+					return current
+				}
+			}
+			return StateASPInactive
+		}
 		return current
 	}
 	if c.ackedContextlessAS {
@@ -1296,39 +1303,22 @@ func (c *Association) handleHeartbeat(beat *messages.Heartbeat) error {
 // may optionally contain an opaque Heartbeat Data parameter that MUST be echoed
 // back unchanged in the related Heartbeat Ack message."
 func (c *Association) handleHeartbeatAck(beatAck *messages.HeartbeatAck) error {
-	// An Ack is only meaningful against a BEAT we actually sent. Without
-	// outstanding data any peer could forge a liveness token and defeat the
-	// T(beat) detection of a dead link.
-	myData := c.currentBeatData()
-	if len(myData) == 0 {
-		return NewUnexpectedMessageError(beatAck)
-	}
-
-	// The Heartbeat Data parameter is optional on the wire (RFC 4666 Section
-	// 4.3.4.6), so a peer may omit it entirely: reject rather than dereference.
 	if beatAck.HeartbeatData == nil {
 		return NewUnexpectedMessageError(beatAck)
 	}
-
-	dataFromPeer := beatAck.HeartbeatData.HeartbeatData()
-	if len(dataFromPeer) != len(myData) {
+	echo := beatAck.HeartbeatData.HeartbeatData()
+	c.muBeat.Lock()
+	defer c.muBeat.Unlock()
+	if len(c.beatData) == 0 || !bytes.Equal(echo, c.beatData) {
 		return NewUnexpectedMessageError(beatAck)
 	}
-	for i, p := range dataFromPeer {
-		if p != myData[i] {
-			return NewUnexpectedMessageError(beatAck)
-		}
+	// Compare, retire and signal under one lock (RFC 4666 §4.3.4.6).
+	// A duplicate cannot claim the echo or notify a successor round.
+	c.beatData = nil
+	select {
+	case c.beatAckChan <- struct{}{}:
+	default:
 	}
-
-	// The echo is genuine, so retire it: this Ack has answered its BEAT and no
-	// copy of it may satisfy the next one. Retiring only after the comparison
-	// keeps a bogus Ack from clearing the data the real Ack still needs, and
-	// the compare-and-clear is atomic so a duplicate racing in on another
-	// goroutine cannot also claim the same outstanding BEAT.
-	if !c.consumeBeatData() {
-		return NewUnexpectedMessageError(beatAck)
-	}
-
 	return nil
 }
 

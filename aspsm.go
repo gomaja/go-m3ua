@@ -27,7 +27,7 @@ func (c *Association) beginASPSM() (*pendingRequest, error) {
 	request, cancelled := c.startASPSM()
 	c.reportCancelledActivations(cancelled)
 	// Entry actions report submission, never a retired procedure's result.
-	if _, err := c.submitPendingControl(request, request.msg); err != nil {
+	if _, err := c.submitPendingControl(context.Background(), request, request.msg); err != nil {
 		c.cancelTAckRequest(request)
 		return nil, err
 	}
@@ -54,9 +54,6 @@ func (c *Association) startASPSM() (*pendingRequest, []*pendingRequest) {
 		cancelled = c.stopASPActivationsLocked(nil, "ASP Up")
 	}
 	c.tack.mu.Unlock()
-	if registered {
-		go c.runTAck(request, requestAspUp)
-	}
 	return request, cancelled
 }
 
@@ -519,7 +516,7 @@ func (c *Association) initiateASPDown() (*pendingRequest, error) {
 
 func (c *Association) beginASPDown(ctx context.Context, shutdownOwned bool) (*pendingRequest, error) {
 	aspDown := messages.NewAspDown(nil)
-	request := c.startTAckRequest(aspDown, requestAspDown, shutdownOwned)
+	request := c.startTAckRequest(ctx, aspDown, requestAspDown, shutdownOwned)
 	if _, err := c.writePendingControl(ctx, request, aspDown); err != nil {
 		c.cancelTAckRequest(request)
 		return nil, err

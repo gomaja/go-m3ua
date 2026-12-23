@@ -766,7 +766,7 @@ func TestWriteSignalOfDataUsesTheSameAdmissionAndOutcomeRules(t *testing.T) {
 			if err != nil {
 				return 0, err
 			}
-			stream, err := conn.outboundDataStream(message.(*messages.Data))
+			stream, _, err := conn.outboundDataStream(message.(*messages.Data))
 			if err != nil {
 				return 0, err
 			}

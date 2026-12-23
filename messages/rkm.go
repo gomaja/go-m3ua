@@ -272,11 +272,8 @@ func (message *DeregistrationRequest) UnmarshalBinary(b []byte) error {
 }
 
 func (message *DeregistrationRequest) validate() error {
-	if err := requireParameter(message.RoutingContext, "Routing Context"); err != nil {
+	if err := requireParameter(message.RoutingContext, params.RoutingContext, "Routing Context"); err != nil {
 		return err
-	}
-	if message.RoutingContext.Tag != params.RoutingContext {
-		return fmt.Errorf("%w: expected Routing Context", ErrInvalidParameter)
 	}
 	return validateRKMExtensions(message.Others, "Deregistration Request")
 }

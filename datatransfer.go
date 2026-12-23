@@ -152,26 +152,33 @@ func (c *Association) WriteDataContext(ctx context.Context, request DataRequest)
 	frame := c.encodeDataFrame(&request)
 
 	if err := c.withSGPCongestionAdmission(ctx, request.AS, &request.ProtocolData, stream, func(decision *sgpCongestionDecision) error {
-		return c.submitDataContext(ctx, frame, request.AS, stream, decision)
+		return c.submitDataContext(ctx, frame, request.AS, stream, dataAdmission{payload: &request.ProtocolData, decision: decision})
 	}); err != nil {
 		return 0, err
 	}
 	return len(request.ProtocolData.Data), nil
 }
 
+// dataAdmission carries the validated routing label to final admission.
+// Raw messages may omit a scope that was resolved from configuration. Keep
+// their wire parameters for diagnostics without re-parsing the frame.
+type dataAdmission struct {
+	payload  *params.ProtocolDataPayload
+	raw      *messages.Data
+	decision *sgpCongestionDecision
+}
+
 // submitDataContext owns the socket gate across submission, so DATA cannot
 // overtake a control frame between its NoWait attempt and blocking retry.
-func (c *Association) submitDataContext(ctx context.Context, frame []byte, key ASKey, stream uint16, decisions ...*sgpCongestionDecision) error {
+func (c *Association) submitDataContext(ctx context.Context, frame []byte, key ASKey, stream uint16, admission dataAdmission) error {
 	if err := c.sendMu.LockContext(ctx); err != nil {
 		return newDataNotSent(key, stream, err)
 	}
 	defer c.sendMu.Unlock()
-	if len(decisions) != 0 {
-		if err := c.checkSGPCongestionDecision(key, stream, decisions[0]); err != nil {
-			return err
-		}
+	if err := c.checkSGPCongestionDecision(key, stream, admission.decision); err != nil {
+		return err
 	}
-	mismatch, err := c.validateMethodDataFrame(key, frame)
+	mismatch, err := c.validateDataAdmission(key, admission)
 	if err != nil {
 		return newDataNotSent(key, stream, err)
 	}
@@ -357,7 +364,7 @@ func (c *Association) writeRawData(
 
 	// The same order as WriteData: the stream constraints of Section 1.4.7
 	// before the Application Server binding.
-	stream, err := c.outboundDataStream(data)
+	stream, payload, err := c.outboundDataStream(data)
 	if err != nil {
 		return 0, newDataNotSent(ASKey{}, 0, err)
 	}
@@ -382,10 +389,7 @@ func (c *Association) writeRawData(
 	}
 	written := encoded
 	submit := func(decision *sgpCongestionDecision) error {
-		mismatch, validationErr := c.validateMethodDataFrame(scope, frame)
-		if validationErr != nil {
-			return newDataNotSent(scope, stream, validationErr)
-		}
+		admission := dataAdmission{payload: payload, raw: data, decision: decision}
 		// The decoded-message seam preserves the same final decision fence.
 		if c.signalWriter != nil {
 			// Preserve per-AS recorder concurrency when the gate is disabled.
@@ -394,6 +398,10 @@ func (c *Association) writeRawData(
 			if c.cfg.CongestionAdmission != nil {
 				c.sendMu.Lock()
 				defer c.sendMu.Unlock()
+			}
+			mismatch, validationErr := c.validateDataAdmission(scope, admission)
+			if validationErr != nil {
+				return newDataNotSent(scope, stream, validationErr)
 			}
 			if err := c.checkSGPCongestionDecision(scope, stream, decision); err != nil {
 				return err
@@ -411,13 +419,9 @@ func (c *Association) writeRawData(
 			}
 			return nil
 		}
-		return c.submitDataContext(context.Background(), frame, scope, stream, decision)
+		return c.submitDataContext(context.Background(), frame, scope, stream, admission)
 	}
 	if enforceTrafficScope {
-		payload, decodeErr := data.ProtocolData.ProtocolData()
-		if decodeErr != nil {
-			return 0, newDataNotSent(scope, stream, decodeErr)
-		}
 		err = c.withSGPCongestionAdmission(context.Background(), scope, payload, stream, submit)
 	} else {
 		var decision *sgpCongestionDecision
@@ -452,27 +456,27 @@ func decodeOutboundData(frame []byte) (*messages.Data, error) {
 	return data, nil
 }
 
-// outboundDataStream is the stream a caller-built DATA travels on: the one its
-// own Signalling Link Selection maps to, validated like every other.
-func (c *Association) outboundDataStream(data *messages.Data) (uint16, error) {
+// outboundDataStream resolves the caller-built DATA stream and returns its
+// validated routing label for congestion checks at submission.
+func (c *Association) outboundDataStream(data *messages.Data) (uint16, *params.ProtocolDataPayload, error) {
 	payload, err := data.ProtocolData.ProtocolData()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	// Built-in and custom codecs preserve received octets for inspection.
 	// Keep SI-0 send admission uniform across roles: RFC 4666 §1.4.3.2
 	// forbids SG/ASP encapsulation, and IPSP needs no SS7 interworking (§1.4.3.4).
 	if payload.ServiceIndicator == 0 {
-		return 0, ErrMTPManagementData
+		return 0, nil, ErrMTPManagementData
 	}
 	if err := validateNetworkIndicator(payload.NetworkIndicator); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	stream := c.streamFor(payload.SignallingLinkSelection)
 	if err := c.checkDataStream(stream); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return stream, nil
+	return stream, payload, nil
 }
 
 // outboundDataScopeForMessage resolves the Application Server a caller-built

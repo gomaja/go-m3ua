@@ -61,10 +61,7 @@ func (d *DestinationUserPartUnavailable) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (d *DestinationUserPartUnavailable) MarshalTo(b []byte) error {
-	if err := requireParameter(d.AffectedPointCode, "Affected Point Code"); err != nil {
-		return err
-	}
-	if err := requireParameter(d.UserCause, "User/Cause"); err != nil {
+	if err := d.validateParameters(); err != nil {
 		return err
 	}
 	if len(b) < d.MarshalLen() {
@@ -163,10 +160,29 @@ func (d *DestinationUserPartUnavailable) UnmarshalBinary(b []byte) error {
 			d.Others = append(d.Others, pr)
 		}
 	}
-	if err := requireParameter(d.AffectedPointCode, "Affected Point Code"); err != nil {
+
+	return d.validateParameters()
+}
+
+func (d *DestinationUserPartUnavailable) validateParameters() error {
+	if err := validateParameterFields(d.Others,
+		parameterField{d.AffectedPointCode, params.AffectedPointCode, "Affected Point Code"},
+		parameterField{d.UserCause, params.UserCause, "User/Cause"},
+		parameterField{d.NetworkAppearance, params.NetworkAppearance, ""},
+		parameterField{d.RoutingContext, params.RoutingContext, ""},
+		parameterField{d.InfoString, params.InfoString, ""}); err != nil {
 		return err
 	}
-	return requireParameter(d.UserCause, "User/Cause")
+	// RFC 4666 §3.4.5 permits only one unmasked DPC. Preserve the TLV
+	// length error for malformed words (as distinct from a list or mask).
+	value := d.AffectedPointCode.Data
+	if len(value) == 0 || len(value)%4 != 0 {
+		return params.ErrInvalidLength
+	}
+	if len(value) != 4 || value[0] != 0 {
+		return fmt.Errorf("%w: DUPU requires one unmasked affected point code", params.ErrInvalidValue)
+	}
+	return nil
 }
 
 // SetLength sets the length in Length field.

@@ -59,7 +59,7 @@ func (n *Notify) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (n *Notify) MarshalTo(b []byte) error {
-	if err := requireParameter(n.Status, "Status"); err != nil {
+	if err := n.validateParameters(); err != nil {
 		return err
 	}
 	if len(b) < n.MarshalLen() {
@@ -152,7 +152,15 @@ func (n *Notify) UnmarshalBinary(b []byte) error {
 			n.Others = append(n.Others, pr)
 		}
 	}
-	return requireParameter(n.Status, "Status")
+	return n.validateParameters()
+}
+
+func (n *Notify) validateParameters() error {
+	return validateParameterFields(n.Others,
+		parameterField{n.Status, params.Status, "Status"},
+		parameterField{n.AspIdentifier, params.AspIdentifier, ""},
+		parameterField{n.RoutingContext, params.RoutingContext, ""},
+		parameterField{n.InfoString, params.InfoString, ""})
 }
 
 // SetLength sets the length in Length field.

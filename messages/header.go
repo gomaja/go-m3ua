@@ -5,6 +5,7 @@
 package messages
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -67,10 +68,10 @@ func (h *Header) MarshalTo(b []byte) error {
 	return nil
 }
 
-// ParseHeader decodes given byte sequence as a M3UA common header.
+// ParseHeader borrows b for Payload. Keep b unchanged while using the header.
 func ParseHeader(b []byte) (*Header, error) {
 	h := &Header{}
-	if err := h.UnmarshalBinary(b); err != nil {
+	if err := h.decodeBorrowed(b); err != nil {
 		return nil, err
 	}
 
@@ -79,6 +80,14 @@ func ParseHeader(b []byte) (*Header, error) {
 
 // UnmarshalBinary sets the values retrieved from byte sequence in a M3UA common header.
 func (h *Header) UnmarshalBinary(b []byte) error {
+	if err := h.decodeBorrowed(b); err != nil {
+		return err
+	}
+	h.Payload = bytes.Clone(h.Payload)
+	return nil
+}
+
+func (h *Header) decodeBorrowed(b []byte) error {
 	l := len(b)
 	if l < 8 {
 		return ErrTooShortToParse

@@ -59,7 +59,7 @@ func (d *DestinationAvailable) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (d *DestinationAvailable) MarshalTo(b []byte) error {
-	if err := requireParameter(d.AffectedPointCode, "Affected Point Code"); err != nil {
+	if err := validateDestinationParameters(d.NetworkAppearance, d.RoutingContext, d.AffectedPointCode, d.InfoString, d.Others); err != nil {
 		return err
 	}
 	if len(b) < d.MarshalLen() {
@@ -147,7 +147,7 @@ func (d *DestinationAvailable) UnmarshalBinary(b []byte) error {
 			d.Others = append(d.Others, pr)
 		}
 	}
-	return requireParameter(d.AffectedPointCode, "Affected Point Code")
+	return requireParameter(d.AffectedPointCode, params.AffectedPointCode, "Affected Point Code")
 }
 
 // SetLength sets the length in Length field.
