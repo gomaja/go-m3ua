@@ -1553,6 +1553,9 @@ func (c *Association) writeSignalFrameObserved(ctx context.Context, m3 messages.
 	} else {
 		if ctx != nil && ctx.Done() != nil {
 			if err = c.sendMu.LockContext(ctx); err != nil {
+				if tracking != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					tracking.callerContextError = true
+				}
 				return 0, err
 			}
 		} else {
@@ -1581,7 +1584,11 @@ func (c *Association) writeSignalFrameObserved(ctx context.Context, m3 messages.
 				case ctx != nil && ctx.Done() != nil:
 					_, err = c.controlSender().SendMsgContext(ctx, buf, options)
 					if err != nil {
-						tracking.observeRelease(c)
+						if tracking != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+							tracking.callerContextError = true
+						} else {
+							tracking.observeRelease(c)
+						}
 					}
 				default:
 					_, err = c.controlSender().SendMsg(buf, options)
