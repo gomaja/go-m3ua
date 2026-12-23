@@ -53,7 +53,7 @@ func TestDUPUSendRequiresSingleUnmaskedDestination(t *testing.T) {
 									t.Fatal(err)
 								}
 								if roundTrip, err := decoded.MarshalBinary(); err != nil || string(roundTrip) != string(raw) {
-									t.Fatalf("DUPU round trip: %v", err)
+									t.Fatalf("DUPU round trip: err=%v, got=%x, want=%x", err, roundTrip, raw)
 								}
 							}
 						}

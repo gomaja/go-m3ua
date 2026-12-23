@@ -5,6 +5,7 @@
 package m3ua
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 
@@ -91,11 +92,19 @@ func (c *Association) handleData(ctx context.Context, data *messages.Data, raw [
 		return
 	}
 	// The receive frame already belongs to this delivery. Borrow its user
-	// octets rather than making a second payload-sized copy.
+	// octets on ordinary DATA frames to avoid a second payload-sized copy, but
+	// compact oversized frames (for example, a small payload paired with large
+	// accepted extensions) so queued deliveries cannot pin excess frame memory.
 	payload, err := params.ParseProtocolDataPayload(data.ProtocolData.Data)
 	if err != nil {
 		c.sendErrForMessage(data, raw, ErrFailedToPeelOff)
 		return
+	}
+	const maxBorrowedFrameSlack = 256
+	if len(payload.Data) == 0 && cap(payload.Data) > 0 {
+		payload.Data = []byte{}
+	} else if cap(payload.Data)-len(payload.Data) > maxBorrowedFrameSlack || len(raw)-len(payload.Data) > maxBorrowedFrameSlack {
+		payload.Data = bytes.Clone(payload.Data)
 	}
 	message.protocolData = *payload
 

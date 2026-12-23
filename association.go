@@ -1551,7 +1551,13 @@ func (c *Association) writeSignalFrameObserved(ctx context.Context, m3 messages.
 			return 0, nil
 		}
 	} else {
-		c.sendMu.Lock()
+		if ctx != nil && ctx.Done() != nil {
+			if err = c.sendMu.LockContext(ctx); err != nil {
+				return 0, err
+			}
+		} else {
+			c.sendMu.Lock()
+		}
 		// ShutdownContext claims terminating before its first sendMu acquisition.
 		// RFC 4666 §4.9(a) withdraws ASPIA, optional DEREG, then ASPDN. A REG
 		// that passed entry admission cannot follow a withdrawal on stream 0.
@@ -1565,17 +1571,23 @@ func (c *Association) writeSignalFrameObserved(ctx context.Context, m3 messages.
 			if err == nil {
 				transportAttempted = true
 				options := sctp.SendOptions{Info: &sctpInfo, NoWait: c.applicationWriteDeadline.Load() == nil}
-				if submission == nil {
-					_, err = c.controlSender().SendMsg(buf, options)
-					if err != nil {
-						tracking.observeRelease(c)
-					}
-				} else {
+				switch {
+				case submission != nil:
 					_, err = c.controlSender().SendMsgContext(submission.ctx, buf, options)
 					if err != nil {
 						tracking.observeRelease(c)
 					}
 					err = sconSubmissionError(submission, err)
+				case ctx != nil && ctx.Done() != nil:
+					_, err = c.controlSender().SendMsgContext(ctx, buf, options)
+					if err != nil {
+						tracking.observeRelease(c)
+					}
+				default:
+					_, err = c.controlSender().SendMsg(buf, options)
+					if err != nil {
+						tracking.observeRelease(c)
+					}
 				}
 				c.finishSCONSubmission(submission)
 			}

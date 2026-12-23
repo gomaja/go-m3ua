@@ -283,3 +283,38 @@ func TestShutdownCancellationInterruptsGracefulRelease(t *testing.T) {
 		t.Fatalf("late cancellation replaced the winning release: %v / %v", err, c.Err())
 	}
 }
+
+func TestApplicationWriteHonorsContextCancellationOnSendMu(t *testing.T) {
+	c, _ := newTestConn(t, StateASPInactive, RoleASP)
+	c.signalWriter = nil
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := c.writeSignalFrameObserved(ctx, messages.NewHeartbeat(nil), nil, false, applicationWrite, nil, nil, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("writeSignalFrameObserved(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestHandleDataCompactsOversizedExtensionFrame(t *testing.T) {
+	c, _ := newTestConnWithContexts(t, StateASPActive, RoleASP, 1)
+	c.noteRoutingContextsAcked(params.NewRoutingContext(1))
+	c.noteRoutingContextsActive([]uint32{1})
+	raw := make([]byte, 4096)
+	pd := params.NewProtocolData(0x111111, 0x123456, params.ServiceIndSCCP, 0, 0, 1, []byte("ok"))
+	copy(raw[64:], pd.Data)
+	pd.Data = raw[64 : 64+len(pd.Data)]
+	msg := messages.NewData(nil, params.NewRoutingContext(1), pd, nil)
+	c.handleData(t.Context(), msg, raw)
+	delivered, err := c.ReadData(t.Context())
+	if err != nil {
+		t.Fatalf("ReadData: %v", err)
+	}
+	if string(delivered.ProtocolData.Data) != "ok" {
+		t.Fatalf("payload = %q, want ok", delivered.ProtocolData.Data)
+	}
+	if cap(delivered.ProtocolData.Data) > 64 {
+		t.Fatalf("compacted payload cap = %d, still pins oversized frame", cap(delivered.ProtocolData.Data))
+	}
+}

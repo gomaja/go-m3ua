@@ -81,8 +81,8 @@ func TestInactiveAckJoinDoesNotWaitForCompetingWriters(t *testing.T) {
 	firstDone := make(chan error, 1)
 	go func() { _, err := c.writePendingControl(context.Background(), request, first); firstDone <- err }()
 	<-sender.first
-	// An unrelated BEAT holds sendMu without holding aspTransferMu.
-	// Direct DATA now participates in the mandatory withdrawal drain.
+	// An unrelated BEAT Ack holds sendMu without holding aspTransferMu (unlike
+	// direct DATA, which now participates in the mandatory withdrawal drain).
 	beatDone := make(chan error, 1)
 	go func() {
 		_, err := c.writeControl(heartbeatAckForTest())
