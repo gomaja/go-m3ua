@@ -55,31 +55,9 @@ func (a *AspUp) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (a *AspUp) MarshalTo(b []byte) error {
-	if len(b) < a.MarshalLen() {
-		return ErrTooShortToMarshalBinary
-	}
-
-	a.Header.Payload = make([]byte, a.MarshalLen()-8)
-
-	var offset = 0
-	if param := a.AspIdentifier; param != nil {
-		if err := param.MarshalTo(a.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += param.MarshalLen()
-	}
-
-	if param := a.InfoString; param != nil {
-		if err := param.MarshalTo(a.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += param.MarshalLen()
-	}
-	if err := marshalOtherParams(a.Header.Payload, offset, a.Others); err != nil {
-		return err
-	}
-
-	return a.Header.MarshalTo(b)
+	return marshalASPParameters(b, a.Header, a.MarshalLen(), a.Others,
+		parameterField{a.AspIdentifier, params.AspIdentifier, ""},
+		parameterField{a.InfoString, params.InfoString, ""})
 }
 
 // ParseAspUp decodes given byte sequence as a AspUp.

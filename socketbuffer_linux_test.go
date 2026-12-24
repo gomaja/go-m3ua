@@ -154,7 +154,7 @@ func requireSocketBuffers(t *testing.T, association *Association, wantReceive, w
 
 // socketBufferPeers dials one ASP into a fresh SGP listener and returns both
 // ends once each has reached ASP-ACTIVE.
-func socketBufferPeers(t *testing.T, listenerConfig *ListenerConfig, aspConfig *AssociationConfig) (asp, sgp *Association) {
+func socketBufferPeers(t testing.TB, listenerConfig *ListenerConfig, aspConfig *AssociationConfig) (asp, sgp *Association) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)

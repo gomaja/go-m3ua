@@ -122,6 +122,28 @@ func TestEmptyASPAuthorizationCannotActivateAnyApplicationServer(t *testing.T) {
 	if got := countType(*sent, "ASP Active Ack"); got != 0 {
 		t.Fatalf("membership-less ASP Active drew %d Acks, want 0", got)
 	}
+	if handleErr := asp.handleErrors(err); handleErr != nil {
+		t.Fatalf("handleErrors(contextless Invalid Routing Context) = %v, want nil", handleErr)
+	}
+	var sentErr *messages.Error
+	for _, msg := range *sent {
+		if e, ok := msg.(*messages.Error); ok {
+			sentErr = e
+			break
+		}
+	}
+	if sentErr == nil {
+		t.Fatalf("contextless ASP Active with no membership sent no Error message")
+	}
+	if sentErr.ErrorCode == nil || sentErr.ErrorCode.ErrorCode() != params.ErrInvalidRoutingContext {
+		t.Fatalf("Error code = %v, want ErrInvalidRoutingContext", sentErr.ErrorCode)
+	}
+	if sentErr.RoutingContext != nil {
+		t.Fatalf("contextless Error carried Routing Context %v, want nil", sentErr.RoutingContext.RoutingContexts())
+	}
+	if _, marshalErr := sentErr.MarshalBinary(); marshalErr != nil {
+		t.Fatalf("contextless Invalid Routing Context Error MarshalBinary = %v", marshalErr)
+	}
 }
 
 func TestEmptyASPAuthorizationDoesNotJoinContextlessApplicationServer(t *testing.T) {

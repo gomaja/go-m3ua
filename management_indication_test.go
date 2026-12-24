@@ -212,3 +212,31 @@ func TestManagementErrorWithoutARoutingContextReportsConfiguredMembership(t *tes
 		t.Errorf("ASKeys = %+v, want %+v", indication.ASKeys, wantKeys)
 	}
 }
+
+// RFC 4666 §3.8.1 obliges the sender of these codes to include the rejected
+// detail. A peer omitting it has still refused something, so its Error reaches
+// Layer Management (§§1.6.3, 4.2.1) and is never answered with another Error.
+func TestInboundErrorWithoutRequiredDetailIsIndicated(t *testing.T) {
+	for _, code := range []uint32{
+		params.UnsupportedMessageErrorClass, params.UnsupportedMessageErrorType,
+		params.ErrDestinationStatusUnknown, params.ErrInvalidNetworkAppearance, params.ErrInvalidRoutingContext,
+	} {
+		wire, err := messages.New(1, messages.MsgClassManagement, messages.MsgTypeError, params.NewErrorCode(code)).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, sent := newTestConn(t, StateASPInactive, RoleASP)
+		a.dispatchRaw(context.Background(), inbound{kind: inboundMessage, ppid: M3UAPPID, data: wire})
+		select {
+		case ind := <-a.ManagementIndications():
+			if ind.Kind != ManagementError || ind.ErrorCode != code || ind.DiagnosticInformation != nil {
+				t.Errorf("code %#x: indication %+v", code, ind)
+			}
+		default:
+			t.Errorf("code %#x: Error dropped without an M-ERROR indication", code)
+		}
+		if a.lastRecv.Load() == 0 || len(*sent)+len(a.errChan) != 0 {
+			t.Errorf("code %#x: activity %v, replies %d", code, a.lastRecv.Load() != 0, len(*sent)+len(a.errChan))
+		}
+	}
+}

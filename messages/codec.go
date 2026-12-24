@@ -27,7 +27,7 @@ type parameterField struct {
 	requiredName string
 }
 
-// RFC 4666 §§3.4 and 3.8 define singleton fields. A known tag in Others
+// RFC 4666 §3.2 makes fields singletons unless explicitly repeated. A known tag in Others
 // would bypass its typed field or produce a duplicate on the wire.
 func validateParameterFields(others []*params.Param, fields ...parameterField) error {
 	for _, field := range fields {
@@ -47,6 +47,32 @@ func validateParameterFields(others []*params.Param, fields ...parameterField) e
 		}
 	}
 	return nil
+}
+
+// RFC 4666 §§3.5 and 3.7. Validate the same fields we write, including
+// absent optional fields whose tags must not be hidden in Others.
+func marshalASPParameters(b []byte, header *Header, length int, others []*params.Param, fields ...parameterField) error {
+	if header == nil || len(b) < length {
+		return ErrTooShortToMarshalBinary
+	}
+	if err := validateParameterFields(others, fields...); err != nil {
+		return err
+	}
+	payload := make([]byte, length-8)
+	offset := 0
+	for _, field := range fields {
+		if p := field.value; p != nil {
+			if err := p.MarshalTo(payload[offset:]); err != nil {
+				return err
+			}
+			offset += p.MarshalLen()
+		}
+	}
+	if err := marshalOtherParams(payload, offset, others); err != nil {
+		return err
+	}
+	header.Payload = payload
+	return header.MarshalTo(b)
 }
 
 func validateDestinationParameters(na, rc, apc, info *params.Param, others []*params.Param) error {

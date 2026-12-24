@@ -57,38 +57,10 @@ func (a *AspActiveAck) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (a *AspActiveAck) MarshalTo(b []byte) error {
-	if len(b) < a.MarshalLen() {
-		return ErrTooShortToMarshalBinary
-	}
-
-	a.Header.Payload = make([]byte, a.MarshalLen()-8)
-
-	var offset = 0
-	if param := a.TrafficModeType; param != nil {
-		if err := param.MarshalTo(a.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += param.MarshalLen()
-	}
-
-	if param := a.RoutingContext; param != nil {
-		if err := param.MarshalTo(a.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += param.MarshalLen()
-	}
-
-	if param := a.InfoString; param != nil {
-		if err := param.MarshalTo(a.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += param.MarshalLen()
-	}
-	if err := marshalOtherParams(a.Header.Payload, offset, a.Others); err != nil {
-		return err
-	}
-
-	return a.Header.MarshalTo(b)
+	return marshalASPParameters(b, a.Header, a.MarshalLen(), a.Others,
+		parameterField{a.TrafficModeType, params.TrafficModeType, ""},
+		parameterField{a.RoutingContext, params.RoutingContext, ""},
+		parameterField{a.InfoString, params.InfoString, ""})
 }
 
 // ParseAspActiveAck decodes given byte sequence as a AspActiveAck.

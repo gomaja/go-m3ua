@@ -4,6 +4,8 @@
 
 package params
 
+import "encoding/binary"
+
 // NewRoutingContext creates the RoutingContext Parameter.
 // Multiple number of RoutingContext will be accepted.
 // Note that this returns *Param, as no specific structure in this parameter.
@@ -17,16 +19,10 @@ func NewRoutingContext(rtCxts ...uint32) *Param {
 // payload whose length is not a multiple of four, or is empty; the decoder
 // yields nothing in that case and there is no context to return.
 func (p *Param) RoutingContext() uint32 {
-	if p == nil || p.Tag != RoutingContext {
+	if p == nil || p.Tag != RoutingContext || len(p.Data) == 0 || len(p.Data)%4 != 0 {
 		return 0
 	}
-
-	rcs := p.RoutingContexts()
-	if len(rcs) == 0 {
-		return 0
-	}
-
-	return rcs[0]
+	return binary.BigEndian.Uint32(p.Data)
 }
 
 // RoutingContexts returns multiple RoutingContexts from Param.

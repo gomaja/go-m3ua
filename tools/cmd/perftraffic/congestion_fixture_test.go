@@ -1,11 +1,6 @@
 package main
 
-import (
-	"context"
-	"testing"
-
-	"github.com/gomaja/go-m3ua"
-)
+import "github.com/gomaja/go-m3ua"
 
 func nationalCongestionEndpointConfig(config m3ua.EndpointConfig) m3ua.EndpointConfig {
 	if config.Congestion == nil || config.Congestion.Default.Method == 0 {
@@ -28,18 +23,4 @@ func nationalCongestionCommandConfig(config commandConfig) commandConfig {
 		config.CongestionMethod = m3ua.CongestionNationalWithPriorities
 	}
 	return config
-}
-
-// runSenderWithoutTransportCongestion isolates accounting/drain tests from the
-// independent backlog-derived local-user gate, using the public configuration.
-func runSenderWithoutTransportCongestion(t *testing.T, ctx context.Context, config commandConfig) (combinedResult, error) {
-	t.Helper()
-	endpointConfig := senderEndpointConfig(config)
-	endpointConfig.TransportCongestion = &m3ua.TransportCongestionConfig{Disabled: true}
-	endpoint, err := m3ua.NewEndpoint(endpointConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = endpoint.Close() }()
-	return runDirectSender(ctx, config, endpoint)
 }

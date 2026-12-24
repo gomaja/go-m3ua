@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gomaja/go-m3ua/messages/params"
 )
@@ -231,5 +232,28 @@ func TestCoallocatedReceiveMessagesRemainIndependentAcrossConcurrentReads(testCo
 	}
 	if len(seenPointers) != messageCount {
 		testContext.Errorf("received %d distinct ProtocolData objects, want %d", len(seenPointers), messageCount)
+	}
+}
+
+// A clipped parameter slice can still point into a much larger SCTP buffer.
+// The delivered user bytes must not keep that excess storage alive.
+func TestReceiveCompactsOversizedFrameCapacity(t *testing.T) {
+	a, _ := newDataWriteAssociation(t, 1)
+	wire, err := inboundData(1, "small").MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, len(wire), 65536)
+	copy(frame, wire)
+	a.dispatchRaw(context.Background(), inbound{kind: inboundMessage, ppid: M3UAPPID, stream: 1, data: frame})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	msg, err := a.ReadData(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(frame)
+	if string(msg.ProtocolData.Data) != "small" {
+		t.Fatal("delivery retained oversized frame")
 	}
 }

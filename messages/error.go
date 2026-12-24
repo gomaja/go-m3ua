@@ -64,6 +64,9 @@ func (e *Error) MarshalTo(b []byte) error {
 	if err := e.validateParameters(); err != nil {
 		return err
 	}
+	if err := e.validateRequiredDetail(); err != nil {
+		return err
+	}
 	if len(b) < e.MarshalLen() {
 		return ErrTooShortToMarshalBinary
 	}
@@ -175,6 +178,28 @@ func (e *Error) validateParameters() error {
 		parameterField{e.NetworkAppearance, params.NetworkAppearance, ""},
 		parameterField{e.AffectedPointCode, params.AffectedPointCode, ""},
 		parameterField{e.DiagnosticInformation, params.DiagnosticInformation, ""})
+}
+
+// validateRequiredDetail applies the sender's duty in RFC 4666 §3.8.1 to
+// include the detail identifying the rejected input. Presence is distinct from
+// a zero value or empty Diagnostic Information. Only the encoder enforces it: a
+// received Error lacking the detail cannot be answered with another Error and
+// still has to reach Layer Management as M-ERROR (§§1.6.3 and 4.2).
+//
+// ErrInvalidRoutingContext is intentionally excluded here: while §3.8.1 echoes
+// offending Routing Contexts when the peer supplied them, §4.3.4.3 also directs
+// sending Invalid Routing Context when an ASP Active omits Routing Context and
+// no Routing Keys are defined, leaving no context value to include.
+func (e *Error) validateRequiredDetail() error {
+	switch e.ErrorCode.ErrorCode() {
+	case params.UnsupportedMessageErrorClass, params.UnsupportedMessageErrorType:
+		return requireParameter(e.DiagnosticInformation, params.DiagnosticInformation, "Diagnostic Information")
+	case params.ErrDestinationStatusUnknown:
+		return requireParameter(e.AffectedPointCode, params.AffectedPointCode, "Affected Point Code")
+	case params.ErrInvalidNetworkAppearance:
+		return requireParameter(e.NetworkAppearance, params.NetworkAppearance, "Network Appearance")
+	}
+	return nil
 }
 
 // SetLength sets the length in Length field.

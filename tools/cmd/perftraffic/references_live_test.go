@@ -61,14 +61,6 @@ func (endpoint cohortRoutingEndpoint) Dial(ctx context.Context, local, remote *s
 	return endpoint.routingM3UAEndpoint.Dial(ctx, local, remote, &copied)
 }
 
-type cohortConnector struct{ m3uaConnector }
-
-func (connector cohortConnector) Dial(ctx context.Context, network string, local, remote *sctp.Addr, config *m3ua.AssociationConfig) (*m3ua.Association, error) {
-	copied := *config
-	copied.TAck = cohortTAck
-	return connector.m3uaConnector.Dial(ctx, network, local, remote, &copied)
-}
-
 type routeReferenceLiveFixture struct {
 	ctx        context.Context
 	clock      *cohortTestClock
