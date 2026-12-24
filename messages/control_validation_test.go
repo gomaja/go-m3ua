@@ -19,7 +19,6 @@ func TestErrorRequiredDetails(t *testing.T) {
 		{params.UnsupportedMessageErrorType, params.NewDiagnosticInformation([]byte("type"))},
 		{params.ErrDestinationStatusUnknown, params.NewAffectedPointCode(42)},
 		{params.ErrInvalidNetworkAppearance, params.NewNetworkAppearance(0)},
-		{params.ErrInvalidRoutingContext, params.NewRoutingContext(0, 1)},
 	} {
 		code := params.NewErrorCode(tc.code)
 		incomplete := NewError(code, nil, nil, nil, nil)
@@ -47,6 +46,24 @@ func TestErrorRequiredDetails(t *testing.T) {
 		wire, err := got.MarshalBinary()
 		if err != nil || !bytes.Equal(wire, complete) {
 			t.Fatalf("code %#x round trip: %x %v", tc.code, wire, err)
+		}
+	}
+
+	// RFC 4666 §4.3.4.3 directs sending Invalid Routing Context without a
+	// Routing Context parameter when a contextless ASP Active finds no RKs.
+	for _, rc := range []*params.Param{nil, params.NewRoutingContext(0, 1)} {
+		msg := NewError(params.NewErrorCode(params.ErrInvalidRoutingContext), rc, nil, nil, nil)
+		wire, err := msg.MarshalBinary()
+		if err != nil {
+			t.Fatalf("Invalid Routing Context (rc=%v) MarshalBinary: %v", rc != nil, err)
+		}
+		got, err := Parse(wire)
+		if err != nil {
+			t.Fatalf("Invalid Routing Context (rc=%v) Parse: %v", rc != nil, err)
+		}
+		reencoded, err := got.MarshalBinary()
+		if err != nil || !bytes.Equal(reencoded, wire) {
+			t.Fatalf("Invalid Routing Context (rc=%v) round trip: %x %v", rc != nil, reencoded, err)
 		}
 	}
 }

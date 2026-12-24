@@ -185,6 +185,11 @@ func (e *Error) validateParameters() error {
 // a zero value or empty Diagnostic Information. Only the encoder enforces it: a
 // received Error lacking the detail cannot be answered with another Error and
 // still has to reach Layer Management as M-ERROR (§§1.6.3 and 4.2).
+//
+// ErrInvalidRoutingContext is intentionally excluded here: while §3.8.1 echoes
+// offending Routing Contexts when the peer supplied them, §4.3.4.3 also directs
+// sending Invalid Routing Context when an ASP Active omits Routing Context and
+// no Routing Keys are defined, leaving no context value to include.
 func (e *Error) validateRequiredDetail() error {
 	switch e.ErrorCode.ErrorCode() {
 	case params.UnsupportedMessageErrorClass, params.UnsupportedMessageErrorType:
@@ -193,8 +198,6 @@ func (e *Error) validateRequiredDetail() error {
 		return requireParameter(e.AffectedPointCode, params.AffectedPointCode, "Affected Point Code")
 	case params.ErrInvalidNetworkAppearance:
 		return requireParameter(e.NetworkAppearance, params.NetworkAppearance, "Network Appearance")
-	case params.ErrInvalidRoutingContext:
-		return requireParameter(e.RoutingContext, params.RoutingContext, "Routing Context")
 	}
 	return nil
 }
