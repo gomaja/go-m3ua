@@ -54,28 +54,8 @@ func (h *Heartbeat) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (h *Heartbeat) MarshalTo(b []byte) error {
-	if len(b) < h.MarshalLen() {
-		return ErrTooShortToMarshalBinary
-	}
-
-	h.Header.Payload = make([]byte, h.MarshalLen()-8)
-
-	var offset int
-	if param := h.HeartbeatData; param != nil {
-		if err := param.MarshalTo(h.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += param.MarshalLen()
-	}
-
-	// RFC 4666 Section 3 permits unrecognised extension parameters. They are
-	// retained so a received BEAT can be answered with the unchanged parameter
-	// set RFC 4666 Section 3.5.6 requires in BEAT Ack.
-	if err := marshalOtherParams(h.Header.Payload, offset, h.Others); err != nil {
-		return err
-	}
-
-	return h.Header.MarshalTo(b)
+	return marshalASPParameters(b, h.Header, h.MarshalLen(), h.Others,
+		parameterField{h.HeartbeatData, params.HeartbeatData, ""})
 }
 
 // ParseHeartbeat decodes given byte sequence as a Heartbeat.

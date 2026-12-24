@@ -34,7 +34,7 @@ func isSCTPUnsupported(err error) bool {
 		(err != nil && strings.Contains(err.Error(), "SCTP is unsupported"))
 }
 
-func skipIfSCTPUnsupported(t *testing.T, err error) {
+func skipIfSCTPUnsupported(t testing.TB, err error) {
 	t.Helper()
 	if isSCTPUnsupported(err) {
 		t.Skipf("skipping socket-backed test: %v", err)

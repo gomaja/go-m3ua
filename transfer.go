@@ -101,9 +101,11 @@ func (c *Association) handleData(ctx context.Context, data *messages.Data, raw [
 		return
 	}
 	const maxBorrowedFrameSlack = 256
-	if len(payload.Data) == 0 && cap(payload.Data) > 0 {
+	// TLV values are capacity-limited to isolate adjacent parameters.
+	// Check the original receive buffer for slack hidden by that limit.
+	if len(payload.Data) == 0 {
 		payload.Data = []byte{}
-	} else if cap(payload.Data)-len(payload.Data) > maxBorrowedFrameSlack || len(raw)-len(payload.Data) > maxBorrowedFrameSlack {
+	} else if cap(payload.Data)-len(payload.Data) > maxBorrowedFrameSlack || cap(raw)-len(payload.Data) > maxBorrowedFrameSlack {
 		payload.Data = bytes.Clone(payload.Data)
 	}
 	message.protocolData = *payload

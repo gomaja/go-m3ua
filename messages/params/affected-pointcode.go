@@ -4,6 +4,8 @@
 
 package params
 
+import "encoding/binary"
+
 // pointCodeMask splits an Affected Point Code word into its Mask octet and its
 // 24-bit point code.
 //
@@ -51,16 +53,11 @@ func NewAffectedPointCodeWithMask(mask uint8, pc uint32) *Param {
 // 0x001234, so the destination that really went away was never marked down and
 // one that cannot exist was. Read the Mask with AffectedPointCodeMasks.
 func (p *Param) AffectedPointCode() uint32 {
-	if p.Tag != AffectedPointCode {
+	if p.AffectedPointCodeCount() == 0 {
 		return 0
 	}
-
-	apcs := p.AffectedPointCodes()
-	if len(apcs) == 0 {
-		return 0
-	}
-
-	return apcs[0]
+	_, pc := pointCodeMask(binary.BigEndian.Uint32(p.Data))
+	return pc
 }
 
 // AffectedPointCodeCount reports how many Affected Point Codes Param carries,
@@ -92,15 +89,10 @@ func (p *Param) AffectedPointCodes() []uint32 {
 	}
 
 	words := p.decodeMultiUint32ValData()
-	if words == nil {
-		return nil
-	}
-
-	pcs := make([]uint32, len(words))
 	for i, w := range words {
-		_, pcs[i] = pointCodeMask(w)
+		_, words[i] = pointCodeMask(w)
 	}
-	return pcs
+	return words
 }
 
 // AffectedPointCodeMasks returns the Mask octet of every Affected Point Code in
@@ -109,18 +101,13 @@ func (p *Param) AffectedPointCodes() []uint32 {
 // A Mask of zero names exactly the point code beside it, which is the ordinary
 // case; anything larger names a contiguous range around it.
 func (p *Param) AffectedPointCodeMasks() []uint8 {
-	if p.Tag != AffectedPointCode {
+	n := p.AffectedPointCodeCount()
+	if n == 0 {
 		return nil
 	}
-
-	words := p.decodeMultiUint32ValData()
-	if words == nil {
-		return nil
-	}
-
-	masks := make([]uint8, len(words))
-	for i, w := range words {
-		masks[i], _ = pointCodeMask(w)
+	masks := make([]uint8, n)
+	for i := range masks {
+		masks[i] = p.Data[4*i]
 	}
 	return masks
 }

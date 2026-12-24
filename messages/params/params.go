@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"unicode/utf8"
 )
 
@@ -102,17 +103,7 @@ func newUint32ValParam(t uint16, u uint32) *Param {
 }
 
 func newUint24ValParam(t uint16, u uint32) *Param {
-	p := &Param{
-		Tag:    t,
-		Length: 8,
-		Data:   make([]byte, 1),
-	}
-	p.Data = append(p.Data, uint32To24(u)...)
-	return p
-}
-
-func uint32To24(n uint32) []byte {
-	return []byte{uint8(n >> 16), uint8(n >> 8), uint8(n)}
+	return newUint32ValParam(t, u&0x00ffffff)
 }
 
 func newUint8ValParam(t uint16, u uint8) *Param {
@@ -231,13 +222,13 @@ func (p *Param) decodeUint32ValData() uint32 {
 
 func (p *Param) decodeMultiUint32ValData() []uint32 {
 	l := len(p.Data)
-	if l%4 != 0 {
+	if l == 0 || l%4 != 0 {
 		return nil
 	}
 
-	var us []uint32
-	for i := 0; i < l/4; i++ {
-		us = append(us, binary.BigEndian.Uint32(p.Data[i*4:(i+1)*4]))
+	us := make([]uint32, l/4)
+	for i := range us {
+		us[i] = binary.BigEndian.Uint32(p.Data[i*4:])
 	}
 	return us
 }
@@ -337,7 +328,9 @@ func (p *Param) unmarshalBinaryAtDepth(b []byte, depth int) error {
 	if int(parameterLength) > l || parameterLength < 4 {
 		return ErrInvalidLength
 	}
-	data := b[4:parameterLength]
+	// Values share a payload. Appending must not overwrite padding or
+	// the next TLV, even when the enclosing message owns its buffer.
+	data := b[4:parameterLength:parameterLength]
 	if err := validateValueLength(tag, len(data)); err != nil {
 		return err
 	}
@@ -553,30 +546,47 @@ func (p *Param) String() string {
 
 // MarshalMultiParams creates the byte sequence from multiple Param instances.
 func MarshalMultiParams(params []*Param) ([]byte, error) {
-	var b []byte
-	for _, param := range params {
-		c, err := param.MarshalBinary()
-		if err != nil {
+	if len(params) == 0 {
+		return nil, nil
+	}
+	total := 0
+	for _, p := range params {
+		if p == nil {
+			return nil, ErrInvalidType
+		}
+		if len(p.Data) > maxParamValueLength || p.MarshalLen() > math.MaxInt-total {
+			return nil, ErrInvalidLength
+		}
+		total += p.MarshalLen()
+	}
+	b := make([]byte, total)
+	offset := 0
+	for _, p := range params {
+		if err := p.MarshalTo(b[offset:]); err != nil {
 			return nil, err
 		}
-		b = append(b, c...)
+		offset += p.MarshalLen()
 	}
 	return b, nil
 }
 
 // ParseMultiParams borrows b for all values. Keep b unchanged while using them.
-//
-// This is easy and useful but slower than decoding one by one.
-// When you don't know the number of Params, this is the only way to decode them.
-// See benchmarks in diameter_test.go for the detail.
 func ParseMultiParams(b []byte) ([]*Param, error) {
 	return parseMultiParamsAtDepth(b, 0)
 }
 
 func parseMultiParamsAtDepth(b []byte, depth int) ([]*Param, error) {
-	var prms []*Param
+	if len(b) == 0 {
+		return nil, nil
+	}
+	storage := make([]Param, parameterBatchSize(b))
+	prms := make([]*Param, 0, len(storage))
 	for len(b) > 0 {
-		p := &Param{}
+		if len(storage) == 0 {
+			storage = make([]Param, parameterBatchSize(b))
+		}
+		p := &storage[0]
+		storage = storage[1:]
 		if err := p.unmarshalBinaryAtDepth(b, depth); err != nil {
 			return nil, err
 		}
@@ -593,4 +603,25 @@ func parseMultiParamsAtDepth(b []byte, depth int) ([]*Param, error) {
 		b = b[paddedLength:]
 	}
 	return prms, nil
+}
+
+// Size a bounded block of descriptors from TLV boundaries, not byte count.
+// A large Protocol Data value needs only one. Leave all validation to the
+// decoder so that a later framing fault cannot hide an earlier value error.
+func parameterBatchSize(b []byte) int {
+	const limit = 16
+	n := 0
+	for len(b) > 0 && n < limit {
+		n++
+		if len(b) < 4 {
+			break
+		}
+		length := int(binary.BigEndian.Uint16(b[2:4]))
+		padded := (length + 3) &^ 3
+		if length < 4 || padded >= len(b) {
+			break
+		}
+		b = b[padded:]
+	}
+	return n
 }

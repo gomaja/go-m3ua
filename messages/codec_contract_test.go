@@ -84,10 +84,10 @@ func TestBorrowedDATAKeepsReceiveBuffer(t *testing.T) {
 	}
 }
 
-func TestManagementEncoderParameterIdentity(t *testing.T) {
+func TestControlEncoderParameterIdentity(t *testing.T) {
 	for _, fixture := range validTypedMessageFixtures() {
 		m := fixture.message
-		if m.MessageClass() != MsgClassSSNM && m.MessageClass() != MsgClassManagement {
+		if m.MessageClass() == MsgClassTransfer || m.MessageClass() == MsgClassRKM {
 			continue
 		}
 		t.Run(fixture.name, func(t *testing.T) {
@@ -100,23 +100,26 @@ func TestManagementEncoderParameterIdentity(t *testing.T) {
 				}
 				name := v.Type().Field(i).Name
 				original := field.Interface().(*params.Param)
-				field.Set(reflect.ValueOf(params.NewHeartbeatData([]byte("wrong"))))
+				if original == nil {
+					// The legacy AspIdentifier fields on BEAT and BEAT Ack
+					// are not part of their wire format (RFC 4666 §3.5.5–6).
+					continue
+				}
+				field.Set(reflect.ValueOf(params.NewParam(0xeffe, []byte("wrong"))))
 				if _, err := m.MarshalBinary(); !errors.Is(err, params.ErrInvalidType) {
 					t.Errorf("%s wrong tag: %v", name, err)
 				}
 				field.Set(reflect.ValueOf(original))
-				if original != nil {
-					others.Set(reflect.ValueOf([]*params.Param{original.Copy()}))
-					if _, err := m.MarshalBinary(); !errors.Is(err, ErrInvalidParameter) {
-						t.Errorf("duplicate %s in Others: %v", name, err)
-					}
-					others.SetZero()
+				others.Set(reflect.ValueOf([]*params.Param{original.Copy()}))
+				if _, err := m.MarshalBinary(); !errors.Is(err, ErrInvalidParameter) {
+					t.Errorf("duplicate %s in Others: %v", name, err)
 				}
-			}
-			v.FieldByName("RoutingContext").SetZero()
-			others.Set(reflect.ValueOf([]*params.Param{params.NewRoutingContext(3)}))
-			if _, err := m.MarshalBinary(); !errors.Is(err, ErrInvalidParameter) {
-				t.Errorf("optional RC in Others: %v", err)
+				field.SetZero()
+				if _, err := m.MarshalBinary(); !errors.Is(err, ErrInvalidParameter) && !errors.Is(err, ErrMissingParameter) {
+					t.Errorf("hidden %s in Others: %v", name, err)
+				}
+				others.SetZero()
+				field.Set(reflect.ValueOf(original))
 			}
 		})
 	}

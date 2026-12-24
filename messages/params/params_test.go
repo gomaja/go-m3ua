@@ -602,3 +602,35 @@ func TestParamCopyNil(t *testing.T) {
 		t.Errorf("(*Param)(nil).Copy() = %v, want nil", got)
 	}
 }
+
+// Exercise multiple descriptor blocks, padding and a malformed last TLV.
+// The first invalid value must still select the error code (RFC 4666 §3.8.1).
+func TestMultiParamBlockBoundaries(t *testing.T) {
+	var list []*Param
+	for i := range 33 {
+		list = append(list, NewParam(0x8000+i, bytes.Repeat([]byte{byte(i)}, i%5)))
+		wire, err := MarshalMultiParams(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseMultiParams(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(list, got); diff != "" {
+			t.Fatalf("%d parameters (-want +got): %s", len(list), diff)
+		}
+		bad := append(wire, 0, 9, 0, 5, 0xab, 0)
+		if _, err := ParseMultiParams(bad); !errors.Is(err, ErrInvalidLength) {
+			t.Fatalf("partial padding after %d parameters: %v", len(list), err)
+		}
+		binary.BigEndian.PutUint16(bad, TrafficModeType)
+		binary.BigEndian.PutUint16(bad[2:], 8)
+		if len(list) > 1 {
+			clear(bad[4:8])
+			if _, err := ParseMultiParams(bad); !errors.Is(err, ErrInvalidTrafficMode) {
+				t.Fatalf("first error after %d parameters: %v", len(list), err)
+			}
+		}
+	}
+}

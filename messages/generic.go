@@ -46,20 +46,18 @@ func (g *Generic) MarshalBinary() ([]byte, error) {
 
 // MarshalTo puts the byte sequence in the byte array given as b.
 func (g *Generic) MarshalTo(b []byte) error {
-	if len(b) < g.MarshalLen() {
+	if g.Header == nil || len(b) < g.MarshalLen() {
 		return ErrTooShortToMarshalBinary
 	}
 
-	g.Header.Payload = make([]byte, g.MarshalLen()-8)
-
-	var offset = 0
-	for _, pr := range g.Params {
-		if err := pr.MarshalTo(g.Header.Payload[offset:]); err != nil {
-			return err
-		}
-		offset += pr.MarshalLen()
+	payload, err := params.MarshalMultiParams(g.Params)
+	if err != nil {
+		return err
 	}
-
+	if payload == nil {
+		payload = []byte{}
+	}
+	g.Header.Payload = payload
 	return g.Header.MarshalTo(b)
 }
 
@@ -85,24 +83,18 @@ func (g *Generic) UnmarshalBinary(b []byte) error {
 	if err != nil {
 		return err
 	}
-	g.Params = append(g.Params, prs...)
+	g.Params = prs
 	return nil
 }
 
-// MarshalLen returns the serial length of Data.
+// MarshalLen returns the serial length of Generic.
 func (g *Generic) MarshalLen() int {
-	l := 8
-	for _, pr := range g.Params {
-		l += pr.MarshalLen()
-	}
-	return l
+	return 8 + paramsMarshalLen(g.Params)
 }
 
 // SetLength sets the length in Length field.
 func (g *Generic) SetLength() {
-	for _, pr := range g.Params {
-		pr.SetLength()
-	}
+	setParamLengths(g.Params)
 
 	g.Header.Length = uint32(g.MarshalLen())
 }
