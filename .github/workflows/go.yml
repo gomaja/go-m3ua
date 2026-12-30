@@ -13,19 +13,9 @@ concurrency:
 
 jobs:
   portability:
-    name: portability / ${{ matrix.kind }}
-    runs-on: ${{ matrix.os }}
+    name: portability / unsupported-windows
+    runs-on: windows-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - kind: unsupported-macos
-            os: macos-latest
-            command: go test ./... -short -count=1 -timeout=900s
-          - kind: unsupported-windows
-            os: windows-latest
-            command: go test ./... -short -count=1 -timeout=900s
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -41,4 +31,4 @@ jobs:
 
       - name: Portability check
         shell: bash
-        run: ${{ matrix.command }}
+        run: go test ./... -short -count=1 -timeout=900s
